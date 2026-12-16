@@ -75,6 +75,10 @@ describe("shipping labels", () => {
     expect(pkg.labelAttempts.map((a) => a.state)).toEqual(["RECOVERED"]);
     expect(sandboxControl.labelPurchases).toBe(1);
     expect(await prisma.auditLog.count({ where: { action: "label.recovered" } })).toBe(1);
+    // The recovered label keeps the cost TikTok charged (quoted price), so profit is not overstated.
+    const charged = (await prisma.sandboxRecord.findFirstOrThrow({ where: { kind: "package", key: pkg.tiktokPackageId! } })).data as { labelCostCents: number };
+    expect(pkg.labelCostCents).toBeGreaterThan(0);
+    expect(pkg.labelCostCents).toBe(charged.labelCostCents);
   });
 
   it("timeout where nothing was bought → confirmed absent, then exactly one retry purchase", async () => {

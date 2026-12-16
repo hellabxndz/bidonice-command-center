@@ -95,7 +95,9 @@ export async function purchaseLabel(packageId: string): Promise<LabelOutcome> {
   const claimed = await prisma.package.updateMany({ where: { id: packageId, labelState: { in: ["NONE", "FAILED"] }, status: { in: ACTIVE_FOR_LABEL as never } }, data: { labelState: "IN_FLIGHT", version: { increment: 1 } } });
   if (claimed.count !== 1) return "CONTENDED";
   const attemptNumber = (pkg.labelAttempts[0]?.attemptNumber ?? 0) + 1;
-  const attempt = await prisma.labelPurchaseAttempt.create({ data: { packageId, attemptNumber, state: "STARTED", simulated: decision.simulated } });
+  // The quoted price is stored up front so a label recovered after an ambiguous timeout still
+  // carries its cost (otherwise estimated profit would be overstated until settlement).
+  const attempt = await prisma.labelPurchaseAttempt.create({ data: { packageId, attemptNumber, state: "STARTED", simulated: decision.simulated, costCents: service.price_cents } });
 
   const gw = actionGateway(shop, decision.simulated);
   let res: ShipPackageResult;
@@ -125,7 +127,9 @@ export async function purchaseLabel(packageId: string): Promise<LabelOutcome> {
 
 async function recordLabelSuccess(packageId: string, attemptId: string, res: ShipPackageResult, simulated: boolean, state: "SUCCEEDED" | "RECOVERED") {
   await prisma.$transaction(async (tx) => {
-    await tx.labelPurchaseAttempt.update({ where: { id: attemptId }, data: { state, successMarker: packageId, costCents: res.costCents, externalRef: res.packageId, finishedAt: clock.now() } });
+    const attemptRow = await tx.labelPurchaseAttempt.findUniqueOrThrow({ where: { id: attemptId } });
+    const costCents = res.costCents ?? attemptRow.costCents; // actual charge, else the quote made for this attempt
+    await tx.labelPurchaseAttempt.update({ where: { id: attemptId }, data: { state, successMarker: packageId, costCents, externalRef: res.packageId, finishedAt: clock.now() } });
     const conflicting = await tx.package.findFirst({ where: { tiktokPackageId: res.packageId, NOT: { id: packageId } } });
     await tx.package.update({
       where: { id: packageId },
@@ -134,7 +138,7 @@ async function recordLabelSuccess(packageId: string, attemptId: string, res: Shi
         status: "LABEL_PURCHASED",
         trackingNumber: res.trackingNumber,
         shippingProvider: res.shippingProvider,
-        labelCostCents: res.costCents,
+        labelCostCents: costCents,
         labelPurchasedAt: clock.now(),
         tiktokPackageId: conflicting ? undefined : res.packageId,
         isSimulated: simulated,
@@ -143,7 +147,7 @@ async function recordLabelSuccess(packageId: string, attemptId: string, res: Shi
       },
     });
     await markApprovalConsumed("LABEL_PURCHASE", packageId, tx);
-    await audit({ action: state === "RECOVERED" ? "label.recovered" : "label.purchased", entityType: "Package", entityId: packageId, metadata: { costCents: res.costCents, simulated, provider: res.shippingProvider } }, tx);
+    await audit({ action: state === "RECOVERED" ? "label.recovered" : "label.purchased", entityType: "Package", entityId: packageId, metadata: { costCents, costSource: res.costCents != null ? "response" : costCents != null ? "quote" : "unknown", simulated, provider: res.shippingProvider } }, tx);
   });
   await enqueue("label.document", { packageId }, { idempotencyKey: `label.document:${packageId}`, priority: 45 });
 }
@@ -165,7 +169,8 @@ export async function verifyLabel(packageId: string): Promise<"RECOVERED" | "NOT
   if (found?.tracking_number) {
     const attemptId = last?.id ?? (await prisma.labelPurchaseAttempt.create({ data: { packageId, attemptNumber: 1, state: "STARTED", simulated: pkg.isSimulated } })).id;
     await recordLabelSuccess(packageId, attemptId, { packageId: found.id, trackingNumber: found.tracking_number, shippingProvider: found.shipping_provider_name ?? "TikTok Shipping", costCents: null }, last?.simulated ?? pkg.isSimulated, "RECOVERED");
-    // Cost is unknown after a recovered timeout; settlement data will supply the actual charge.
+    // The response that carried the actual charge was lost; the attempt's quoted price is used for
+    // estimates and TikTok settlement data supplies the authoritative charge for realized profit.
     return "RECOVERED";
   }
   if (last) await prisma.labelPurchaseAttempt.update({ where: { id: last.id }, data: { state: "FAILED", error: `${last.error ?? ""} | verified: no label exists`.slice(0, 500) } });

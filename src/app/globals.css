@@ -1,0 +1,31 @@
+@import "tailwindcss";
+
+@theme {
+  --color-ink: #0a0a0b;
+  --color-ink-2: #141416;
+  --color-ink-3: #1d1d21;
+  --color-line: #2a2a30;
+  --color-silver: #c9ccd3;
+  --color-silver-2: #9a9ea8;
+  --color-mute: #6b6f78;
+  --color-paper: #f5f5f4;
+  --color-ok: #8fd3a8;
+  --color-warn: #e8c37a;
+  --color-bad: #f08a8a;
+  --font-display: "Didot", "Bodoni 72", "Bodoni MT", "Playfair Display", Georgia, serif;
+  --font-sans: ui-sans-serif, -apple-system, "Helvetica Neue", "Segoe UI", Roboto, Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+
+html { background: var(--color-ink); color: var(--color-paper); }
+body { font-family: var(--font-sans); -webkit-font-smoothing: antialiased; }
+.metal {
+  background: linear-gradient(135deg, #f4f5f7 0%, #b9bcc4 45%, #eef0f3 60%, #9ea2ab 100%);
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+}
+.hairline { border-color: var(--color-line); }
+.num { font-variant-numeric: tabular-nums; }
+:focus-visible { outline: 2px solid var(--color-silver); outline-offset: 2px; }
+input, select, textarea { color-scheme: dark; }
+details > summary { list-style: none; cursor: pointer; }
+details > summary::-webkit-details-marker { display: none; }

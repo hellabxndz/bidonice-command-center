@@ -1,0 +1,87 @@
+"use server";
+import { z } from "zod";
+import { prisma } from "@/lib/db";
+import { clock } from "@/lib/clock";
+import { audit } from "@/lib/audit";
+import { encrypt, encryptJson, randomToken } from "@/lib/crypto";
+import { formAction, zBool, zCents, zId, zInt } from "@/lib/actions";
+import { hashPassword } from "@/lib/auth/password";
+
+export const createSupplier = formAction("suppliers.manage", z.object({ name: z.string().min(2).max(120), contactName: z.string().max(120).optional(), email: z.string().email().optional().or(z.literal("")), phone: z.string().max(40).optional(), website: z.string().max(200).optional() }), async (i, user) => {
+  const slug = i.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) + "-" + randomToken(3).toLowerCase().replace(/[^a-z0-9]/g, "");
+  const s = await prisma.supplier.create({ data: { ...i, email: i.email || null, slug } });
+  await audit({ actorUserId: user.id, action: "supplier.created", entityType: "Supplier", entityId: s.id });
+  return `Supplier profile created (not a confirmed partner until you record authorization).`;
+}, { path: "/suppliers" });
+
+export const updateSupplier = formAction("suppliers.manage", z.object({
+  id: zId, contactName: z.string().max(120).optional(), email: z.string().max(200).optional(), phone: z.string().max(40).optional(), website: z.string().max(200).optional(),
+  fulfillmentFee: zCents, shippingFee: zCents, packagingFee: zCents, minimumOrderQty: zInt.pipe(z.number().min(1)), processingTimeHours: zInt.pipe(z.number().min(1).max(720)),
+  returnPolicy: z.string().max(2000).optional(), replacementPolicy: z.string().max(2000).optional(), notes: z.string().max(2000).optional(),
+}), async (i, user) => {
+  await prisma.supplier.update({ where: { id: i.id }, data: { contactName: i.contactName, email: i.email, phone: i.phone, website: i.website, fulfillmentFeeCents: i.fulfillmentFee, shippingFeeCents: i.shippingFee, packagingFeeCents: i.packagingFee, minimumOrderQty: i.minimumOrderQty, processingTimeHours: i.processingTimeHours, returnPolicy: i.returnPolicy, replacementPolicy: i.replacementPolicy, notes: i.notes } });
+  await audit({ actorUserId: user.id, action: "supplier.updated", entityType: "Supplier", entityId: i.id });
+  return "Supplier updated.";
+}, { path: (i) => `/suppliers/${i.id}` });
+
+export const updateIntegration = formAction("suppliers.manage", z.object({
+  id: zId,
+  integrationMethod: z.enum(["API", "PORTAL", "WEBHOOK", "FILE_EXPORT", "MANUAL"]),
+  integrationStatus: z.enum(["NOT_CONFIGURED", "PENDING_AUTHORIZATION", "SANDBOX", "ACTIVE", "SUSPENDED"]),
+  partnershipConfirmed: zBool, partnershipEvidence: z.string().max(1000).optional(), approvedForCustomerData: zBool,
+  baseUrl: z.string().max(300).optional(), authHeader: z.string().max(60).optional(), authValue: z.string().max(500).optional(), rotateWebhookSecret: zBool,
+}), async (i, user) => {
+  if (i.integrationStatus === "ACTIVE" && (!i.partnershipConfirmed || !i.partnershipEvidence || i.partnershipEvidence.length < 10)) {
+    throw new Error("A supplier can only be ACTIVE after you confirm the partnership and record evidence (signed agreement, date, contact).");
+  }
+  if (i.baseUrl && !i.baseUrl.startsWith("https://")) throw new Error("Supplier endpoints must use HTTPS.");
+  const current = await prisma.supplier.findUniqueOrThrow({ where: { id: i.id } });
+  let newSecret: string | null = null;
+  const data: Record<string, unknown> = {
+    integrationMethod: i.integrationMethod, integrationStatus: i.integrationStatus, partnershipConfirmed: i.partnershipConfirmed, partnershipEvidence: i.partnershipEvidence || null,
+    partnershipConfirmedAt: i.partnershipConfirmed && !current.partnershipConfirmed ? clock.now() : current.partnershipConfirmedAt, approvedForCustomerData: i.approvedForCustomerData,
+  };
+  if (i.baseUrl) data.apiConfigEnc = encryptJson({ baseUrl: i.baseUrl, authHeader: i.authHeader || undefined, authValue: i.authValue || undefined });
+  if (i.rotateWebhookSecret) {
+    newSecret = randomToken(32);
+    data.webhookSecretEnc = encrypt(newSecret);
+  }
+  await prisma.supplier.update({ where: { id: i.id }, data });
+  await audit({ actorUserId: user.id, action: "supplier.integration_updated", entityType: "Supplier", entityId: i.id, metadata: { method: i.integrationMethod, status: i.integrationStatus, partnershipConfirmed: i.partnershipConfirmed, secretRotated: Boolean(newSecret) } });
+  return newSecret ? `Saved. New webhook signing secret (shown once — give it to the supplier securely): ${newSecret}` : "Integration settings saved.";
+}, { path: (i) => `/suppliers/${i.id}` });
+
+export const addWarehouse = formAction("suppliers.manage", z.object({ supplierId: zId, name: z.string().min(2).max(120), addressLine1: z.string().min(3).max(200), city: z.string().min(2).max(80), state: z.string().length(2), postalCode: z.string().min(5).max(10), timezone: z.string().max(60).optional() }), async (i, user) => {
+  const w = await prisma.warehouse.create({ data: { ...i, state: i.state.toUpperCase(), timezone: i.timezone || "America/New_York" } });
+  await audit({ actorUserId: user.id, action: "warehouse.created", entityType: "Warehouse", entityId: w.id });
+  return "Warehouse added (not yet approved as a ship-from location).";
+}, { path: (i) => `/suppliers/${i.supplierId}` });
+
+export const approveWarehouse = formAction("suppliers.manage", z.object({ supplierId: zId, warehouseId: zId, tiktokWarehouseId: z.string().max(64).optional(), approve: zBool }), async (i, user) => {
+  if (i.approve && !i.tiktokWarehouseId) throw new Error("Map the warehouse to the TikTok warehouse it is registered as before approving it as ship-from.");
+  await prisma.warehouse.update({ where: { id: i.warehouseId }, data: { tiktokWarehouseId: i.tiktokWarehouseId || null, isApprovedShipFrom: i.approve, approvedAt: i.approve ? clock.now() : null, approvedById: i.approve ? user.id : null } });
+  await audit({ actorUserId: user.id, action: i.approve ? "warehouse.approved_ship_from" : "warehouse.unapproved", entityType: "Warehouse", entityId: i.warehouseId, metadata: { tiktokWarehouseId: i.tiktokWarehouseId } });
+  return "Warehouse ship-from settings saved.";
+}, { path: (i) => `/suppliers/${i.supplierId}` });
+
+export const addCatalogItem = formAction("suppliers.manage", z.object({ supplierId: zId, supplierSku: z.string().min(1).max(64), name: z.string().min(2).max(200), category: z.string().max(40).optional(), wholesale: zCents, reportedStock: z.string().max(10).optional() }), async (i, user) => {
+  await prisma.supplierCatalogItem.upsert({
+    where: { supplierId_supplierSku: { supplierId: i.supplierId, supplierSku: i.supplierSku } },
+    create: { supplierId: i.supplierId, supplierSku: i.supplierSku, name: i.name, category: i.category, wholesaleCostCents: i.wholesale, supplierReportedStock: i.reportedStock ? Number(i.reportedStock) : null },
+    update: { name: i.name, category: i.category, wholesaleCostCents: i.wholesale, supplierReportedStock: i.reportedStock ? Number(i.reportedStock) : null },
+  });
+  await audit({ actorUserId: user.id, action: "supplier.catalog_item", entityType: "Supplier", entityId: i.supplierId, metadata: { supplierSku: i.supplierSku } });
+  return "Catalog item saved.";
+}, { path: (i) => `/suppliers/${i.supplierId}` });
+
+export const addInspection = formAction("suppliers.manage", z.object({ supplierId: zId, inspectorName: z.string().min(2).max(80), result: z.enum(["PASS", "FAIL", "PARTIAL"]), unitsInspected: zInt.pipe(z.number().min(0)), defects: zInt.pipe(z.number().min(0)), notes: z.string().max(1000).optional() }), async (i, user) => {
+  await prisma.qualityInspection.create({ data: { ...i, inspectedAt: clock.now() } });
+  await audit({ actorUserId: user.id, action: "supplier.inspection", entityType: "Supplier", entityId: i.supplierId, metadata: { result: i.result } });
+  return "Inspection recorded.";
+}, { path: (i) => `/suppliers/${i.supplierId}` });
+
+export const addPortalUser = formAction("employees.manage", z.object({ supplierId: zId, name: z.string().min(2).max(80), email: z.string().email(), password: z.string().min(12).max(200) }), async (i, user) => {
+  const u = await prisma.user.create({ data: { name: i.name, email: i.email.toLowerCase(), role: "FULFILLMENT_PARTNER", supplierId: i.supplierId, passwordHash: await hashPassword(i.password) } });
+  await audit({ actorUserId: user.id, action: "user.created", entityType: "User", entityId: u.id, metadata: { role: "FULFILLMENT_PARTNER", supplierId: i.supplierId } });
+  return `Portal account created for ${u.email}. They can only see this supplier's assignments.`;
+}, { path: (i) => `/suppliers/${i.supplierId}` });

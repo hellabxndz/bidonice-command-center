@@ -28,7 +28,7 @@ export async function buildPayload(assignmentId: string): Promise<FulfillmentPay
     else grouped.set(key, {
       sku: v.sku,
       supplierSku: v.supplierCatalogItem?.supplierSku ?? null,
-      title: v.title,
+      title: `${v.product.name} — ${v.title}`,
       quantity: l.quantity,
       imageUrl: v.imageUrl ?? v.product.imageUrl,
       specs: [v.widthMm ? `${v.widthMm}mm` : null, v.lengthIn ? `${v.lengthIn}in` : null, v.finish, v.material, v.stoneType].filter(Boolean).join(" · "),

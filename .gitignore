@@ -11,3 +11,7 @@ next-env.d.ts
 src/generated
 storage-local
 .vercel
+
+# local database backups (contain encrypted customer data)
+backups/
+*.dump

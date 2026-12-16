@@ -19,7 +19,10 @@
     "test:watch": "vitest",
     "simulate": "tsx scripts/simulate-live.ts",
     "jobs:run": "tsx scripts/run-jobs.ts",
-    "create-owner": "tsx scripts/create-owner.ts"
+    "create-owner": "tsx scripts/create-owner.ts",
+    "db:backup": "bash scripts/backup.sh",
+    "db:restore-verify": "bash scripts/restore-verify.sh",
+    "db:seed:demo": "tsx prisma/seed.ts --demo"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1192.0",
