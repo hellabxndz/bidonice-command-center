@@ -1,0 +1,1022 @@
+// BidOnIce Command Center — database schema
+// Conventions:
+//  * All money is stored as integer cents (Int). Never floats.
+//  * Sales tax is stored separately and is never counted as revenue.
+//  * "isSimulated" marks records produced in DEMO mode or by the mock TikTok client.
+//  * Customer PII (recipient name/address/phone) is only stored encrypted (recipientEnc)
+//    and is purged by the retention job.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────────────────────── Auth / RBAC ─────────────────────────────
+
+enum Role {
+  OWNER
+  MANAGER
+  LIVE_HOST
+  FULFILLMENT_PARTNER
+}
+
+model User {
+  id                String    @id @default(cuid())
+  email             String    @unique
+  name              String
+  passwordHash      String
+  role              Role
+  // Fulfillment partners are bound to exactly one supplier and see only its assignments.
+  supplierId        String?
+  supplier          Supplier? @relation(fields: [supplierId], references: [id])
+  active            Boolean   @default(true)
+  hourlyRateCents   Int       @default(0)
+  failedLoginCount  Int       @default(0)
+  lockedUntil       DateTime?
+  lastLoginAt       DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  sessions          Session[]
+  timeEntries       TimeEntry[]
+  hostedSessions    LiveSession[] @relation("LiveHost")
+  auditLogs         AuditLog[]
+}
+
+model Session {
+  // id = SHA-256 of the random session token; the raw token only lives in the cookie.
+  id         String   @id
+  userId     String
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt  DateTime
+  createdAt  DateTime @default(now())
+  ipHash     String?
+  userAgent  String?
+
+  @@index([userId])
+}
+
+model AuditLog {
+  id          String   @id @default(cuid())
+  actorUserId String?
+  actor       User?    @relation(fields: [actorUserId], references: [id])
+  actorType   String   // USER | SYSTEM | WEBHOOK | SUPPLIER
+  action      String
+  entityType  String?
+  entityId    String?
+  metadata    Json?    // always passed through the redactor first
+  ipHash      String?
+  createdAt   DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([createdAt])
+  @@index([action])
+}
+
+model RateLimitBucket {
+  key         String   @id
+  windowStart DateTime
+  count       Int
+}
+
+// ───────────────────────────── Automation control ─────────────────────────────
+
+enum AutomationMode {
+  DEMO
+  APPROVAL
+  AUTOPILOT
+}
+
+// Singleton row (id = "singleton").
+model AutomationSettings {
+  id                          String         @id @default("singleton")
+  mode                        AutomationMode @default(DEMO)
+  paused                      Boolean        @default(false)
+  pausedAt                    DateTime?
+  pausedById                  String?
+  pauseReason                 String?
+  // Autopilot spending / operational limits (cents unless noted)
+  maxLabelCostPerPackageCents Int            @default(1500)
+  maxDailyLabelSpendCents     Int            @default(0)
+  maxPackagesPerHour          Int            @default(0)
+  restockBudgetCents          Int            @default(0)
+  // Owner-attested readiness items required before AUTOPILOT can be enabled.
+  e2eTestsConfirmedAt         DateTime?
+  e2eTestsConfirmedById       String?
+  // Fulfillment policy
+  consolidationEnabled        Boolean        @default(true)
+  finalizeAfterLiveMinutes    Int            @default(30)
+  shipDeadlineSafetyHours     Int            @default(12)
+  supplierAckTimeoutMinutes   Int            @default(240)
+  // Auctions are disabled until the owner confirms account eligibility.
+  auctionsEnabled             Boolean        @default(false)
+  auctionAccountEligibilityConfirmedAt DateTime?
+  auctionAccountEligibilityConfirmedById String?
+  // Financial estimate parameters (basis points). Replaced by settlement data when available.
+  estReferralFeeBps           Int            @default(600)
+  estTransactionFeeBps        Int            @default(0)
+  lowMarginThresholdBps       Int            @default(2500)
+  // Retention policy (days)
+  piiRetentionDays            Int            @default(90)
+  labelRetentionDays          Int            @default(30)
+  webhookRetentionDays        Int            @default(30)
+  updatedAt                   DateTime       @updatedAt
+}
+
+enum ApprovalType {
+  LABEL_PURCHASE
+  FULFILLMENT_RELEASE
+  PURCHASE_ORDER
+  REFUND
+  REPLACEMENT
+}
+
+enum ApprovalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CONSUMED
+}
+
+model Approval {
+  id           String         @id @default(cuid())
+  type         ApprovalType
+  entityType   String
+  entityId     String
+  status       ApprovalStatus @default(PENDING)
+  amountCents  Int?
+  summary      String
+  requestedAt  DateTime       @default(now())
+  decidedById  String?
+  decidedAt    DateTime?
+  note         String?
+  // "<type>:<entityId>" while PENDING, null otherwise -> at most one pending approval per item.
+  pendingKey   String?        @unique
+
+  @@index([status, type])
+  @@index([entityType, entityId])
+}
+
+// ───────────────────────────── TikTok integration ─────────────────────────────
+
+enum IntegrationStatus {
+  NOT_CONNECTED
+  CONNECTED
+  TOKEN_EXPIRING
+  TOKEN_EXPIRED
+  DEAUTHORIZED
+  ERROR
+}
+
+model TikTokShop {
+  id                     String            @id @default(cuid())
+  shopId                 String            @unique
+  shopCipher             String?
+  shopName               String
+  region                 String            @default("US")
+  sellerType             String?
+  // Encrypted with AES-256-GCM (see src/lib/crypto.ts). Never returned to the browser.
+  accessTokenEnc         String?
+  refreshTokenEnc        String?
+  accessTokenExpiresAt   DateTime?
+  refreshTokenExpiresAt  DateTime?
+  grantedScopes          String[]
+  status                 IntegrationStatus @default(NOT_CONNECTED)
+  lastTokenRefreshAt     DateTime?
+  lastError              String?
+  // A mock shop uses the in-process sandbox client and never calls TikTok.
+  isMock                 Boolean           @default(false)
+  createdAt              DateTime          @default(now())
+  updatedAt              DateTime          @updatedAt
+
+  capabilities           CapabilityCheck[]
+  orders                 Order[]
+}
+
+enum CapabilityStatus {
+  APPROVED
+  MISSING
+  ERROR
+  UNTESTED
+}
+
+model CapabilityCheck {
+  id          String           @id @default(cuid())
+  shopId      String
+  shop        TikTokShop       @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  capability  String
+  status      CapabilityStatus
+  detail      String?
+  checkedAt   DateTime         @default(now())
+
+  @@unique([shopId, capability])
+}
+
+model OAuthState {
+  state      String   @id
+  userId     String
+  createdAt  DateTime @default(now())
+  expiresAt  DateTime
+}
+
+// ───────────────────────────── Webhooks & jobs ─────────────────────────────
+
+enum WebhookStatus {
+  RECEIVED
+  PROCESSED
+  IGNORED
+  FAILED
+}
+
+model WebhookEvent {
+  id             String        @id @default(cuid())
+  source         String        // TIKTOK | SUPPLIER:<slug>
+  dedupeKey      String        // notification id, or sha256(body) when absent
+  eventType      String
+  shopId         String?
+  payload        Json
+  status         WebhookStatus @default(RECEIVED)
+  error          String?
+  receivedAt     DateTime      @default(now())
+  processedAt    DateTime?
+
+  @@unique([source, dedupeKey])
+  @@index([receivedAt])
+}
+
+enum JobStatus {
+  PENDING
+  RUNNING
+  SUCCEEDED
+  DEAD
+  CANCELLED
+}
+
+model Job {
+  id              String    @id @default(cuid())
+  type            String
+  payload         Json
+  status          JobStatus @default(PENDING)
+  priority        Int       @default(100)  // lower runs first
+  attempts        Int       @default(0)
+  maxAttempts     Int       @default(10)
+  runAt           DateTime  @default(now())
+  lockedAt        DateTime?
+  lockedBy        String?
+  lastError       String?
+  // Prevents enqueuing the same logical job twice while it is live. Cleared when the job finishes.
+  idempotencyKey  String?   @unique
+  createdAt       DateTime  @default(now())
+  completedAt     DateTime?
+
+  @@index([status, runAt, priority])
+  @@index([type, status])
+}
+
+// ───────────────────────────── Suppliers & warehouses ─────────────────────────────
+
+enum SupplierIntegrationMethod {
+  API
+  PORTAL
+  WEBHOOK
+  FILE_EXPORT
+  MANUAL
+}
+
+enum SupplierIntegrationStatus {
+  NOT_CONFIGURED
+  PENDING_AUTHORIZATION
+  SANDBOX
+  ACTIVE
+  SUSPENDED
+}
+
+model Supplier {
+  id                    String                    @id @default(cuid())
+  name                  String
+  slug                  String                    @unique
+  contactName           String?
+  email                 String?
+  phone                 String?
+  website               String?
+  integrationMethod     SupplierIntegrationMethod @default(MANUAL)
+  integrationStatus     SupplierIntegrationStatus @default(NOT_CONFIGURED)
+  // A supplier profile is NOT a confirmed partnership until the owner records the authorization.
+  partnershipConfirmed  Boolean                   @default(false)
+  partnershipConfirmedAt DateTime?
+  partnershipEvidence   String?
+  // Whether this supplier may receive customer shipping documents (labels contain the address).
+  approvedForCustomerData Boolean                 @default(false)
+  apiConfigEnc          String?
+  webhookSecretEnc      String?
+  fulfillmentFeeCents   Int                       @default(0)
+  shippingFeeCents      Int                       @default(0)
+  packagingFeeCents     Int                       @default(0)
+  minimumOrderQty       Int                       @default(1)
+  processingTimeHours   Int                       @default(48)
+  returnPolicy          String?
+  replacementPolicy     String?
+  notes                 String?
+  active                Boolean                   @default(true)
+  createdAt             DateTime                  @default(now())
+  updatedAt             DateTime                  @updatedAt
+
+  warehouses            Warehouse[]
+  catalog               SupplierCatalogItem[]
+  inspections           QualityInspection[]
+  purchaseOrders        PurchaseOrder[]
+  assignments           FulfillmentAssignment[]
+  users                 User[]
+  variants              ProductVariant[]
+  reimbursements        SupplierReimbursement[]
+  packages              Package[]
+}
+
+model Warehouse {
+  id                  String    @id @default(cuid())
+  supplierId          String
+  supplier            Supplier  @relation(fields: [supplierId], references: [id])
+  name                String
+  addressLine1        String
+  addressLine2        String?
+  city                String
+  state               String
+  postalCode          String
+  country             String    @default("US")
+  timezone            String    @default("America/New_York")
+  // TikTok warehouse id this physical location is registered as (ship-from).
+  tiktokWarehouseId   String?   @unique
+  // Labels may only be purchased for/delivered to approved ship-from warehouses.
+  isApprovedShipFrom  Boolean   @default(false)
+  approvedAt          DateTime?
+  approvedById        String?
+  active              Boolean   @default(true)
+  createdAt           DateTime  @default(now())
+
+  balances            InventoryBalance[]
+  packages            Package[]
+}
+
+model SupplierCatalogItem {
+  id                    String   @id @default(cuid())
+  supplierId            String
+  supplier              Supplier @relation(fields: [supplierId], references: [id], onDelete: Cascade)
+  supplierSku           String
+  name                  String
+  category              String?
+  wholesaleCostCents    Int
+  // Stock the supplier *reports* for sale. This is NOT BidOnIce-owned inventory.
+  supplierReportedStock Int?
+  attributes            Json?
+  updatedAt             DateTime @updatedAt
+
+  variants              ProductVariant[]
+
+  @@unique([supplierId, supplierSku])
+}
+
+model QualityInspection {
+  id              String   @id @default(cuid())
+  supplierId      String
+  supplier        Supplier @relation(fields: [supplierId], references: [id])
+  purchaseOrderId String?
+  inspectedAt     DateTime @default(now())
+  inspectorName   String
+  result          String   // PASS | FAIL | PARTIAL
+  unitsInspected  Int      @default(0)
+  defects         Int      @default(0)
+  notes           String?
+}
+
+// ───────────────────────────── Products & inventory ─────────────────────────────
+
+enum AuctionEligibility {
+  UNVERIFIED
+  CONFIRMED_ELIGIBLE
+  NOT_ELIGIBLE
+}
+
+model Product {
+  id                       String             @id @default(cuid())
+  name                     String
+  category                 String             // TENNIS_BRACELET | TENNIS_CHAIN | CUBAN_CHAIN | PENDANT | RING | EARRINGS | OTHER
+  description              String?            // approved product description
+  sellingInstructions      String?
+  imageUrl                 String?
+  material                 String?
+  stoneType                String?            // e.g. CZ, MOISSANITE, RHINESTONE, NONE, NATURAL_DIAMOND
+  tiktokProductId          String?            @unique
+  tiktokCategoryId         String?
+  // Created as a TikTok LIVE auction temporary listing (allowlisted API; auctions only).
+  isAuctionTempListing     Boolean            @default(false)
+  auctionEligibility       AuctionEligibility @default(UNVERIFIED)
+  auctionEligibilityNote   String?
+  auctionConfirmedById     String?
+  auctionConfirmedAt       DateTime?
+  status                   String             @default("ACTIVE") // DRAFT | ACTIVE | ARCHIVED
+  createdAt                DateTime           @default(now())
+  updatedAt                DateTime           @updatedAt
+
+  variants                 ProductVariant[]
+}
+
+model ProductVariant {
+  id                     String               @id @default(cuid())
+  productId              String
+  product                Product              @relation(fields: [productId], references: [id], onDelete: Cascade)
+  sku                    String               @unique
+  tiktokSkuId            String?              @unique
+  title                  String
+  widthMm                Decimal?             @db.Decimal(5, 2)
+  lengthIn               Decimal?             @db.Decimal(5, 2)
+  finish                 String?              // GOLD | SILVER | ROSE_GOLD | ...
+  material               String?
+  stoneType              String?
+  attributes             Json?
+  wholesaleCostCents     Int
+  importCostCents        Int                  @default(0)
+  packagingCostCents     Int                  @default(0)
+  minSellPriceCents      Int                  @default(0)
+  listPriceCents         Int                  @default(0)
+  weightGrams            Int                  @default(50)
+  defaultSupplierId      String?
+  defaultSupplier        Supplier?            @relation(fields: [defaultSupplierId], references: [id])
+  supplierCatalogItemId  String?
+  supplierCatalogItem    SupplierCatalogItem? @relation(fields: [supplierCatalogItemId], references: [id])
+  lowStockThreshold      Int                  @default(5)
+  imageUrl               String?
+  active                 Boolean              @default(true)
+  createdAt              DateTime             @default(now())
+  updatedAt              DateTime             @updatedAt
+
+  balances               InventoryBalance[]
+  movements              InventoryMovement[]
+  reservations           InventoryReservation[]
+  orderLines             OrderLine[]
+  poLines                PurchaseOrderLine[]
+}
+
+// Owned inventory per variant per warehouse. Database CHECK constraints (see migration)
+// guarantee onHand >= 0, reserved >= 0 and reserved <= onHand, so overselling is impossible
+// even if application code is wrong.
+model InventoryBalance {
+  id          String         @id @default(cuid())
+  variantId   String
+  variant     ProductVariant @relation(fields: [variantId], references: [id])
+  warehouseId String
+  warehouse   Warehouse      @relation(fields: [warehouseId], references: [id])
+  onHand      Int            @default(0) // physically received & owned by BidOnIce, at warehouse
+  reserved    Int            @default(0) // held for paid orders not yet shipped
+  damaged     Int            @default(0)
+  returned    Int            @default(0) // returned, awaiting inspection
+  inTransit   Int            @default(0) // purchased from supplier, not yet received
+  sold        Int            @default(0) // cumulative units shipped
+  updatedAt   DateTime       @updatedAt
+
+  @@unique([variantId, warehouseId])
+}
+
+model InventoryMovement {
+  id          String         @id @default(cuid())
+  variantId   String
+  variant     ProductVariant @relation(fields: [variantId], references: [id])
+  warehouseId String
+  type        String         // PO_ORDERED | RECEIVED | RESERVED | RELEASED | SHIPPED | DAMAGED | RETURNED | RESTOCKED | ADJUSTMENT
+  quantity    Int
+  refType     String?
+  refId       String?
+  actorUserId String?
+  note        String?
+  createdAt   DateTime       @default(now())
+
+  @@index([variantId, createdAt])
+  @@index([refType, refId])
+}
+
+enum ReservationStatus {
+  ACTIVE
+  RELEASED
+  CONSUMED
+}
+
+model InventoryReservation {
+  id          String            @id @default(cuid())
+  orderLineId String            @unique
+  orderLine   OrderLine         @relation(fields: [orderLineId], references: [id])
+  variantId   String
+  variant     ProductVariant    @relation(fields: [variantId], references: [id])
+  warehouseId String
+  quantity    Int
+  status      ReservationStatus @default(ACTIVE)
+  createdAt   DateTime          @default(now())
+  updatedAt   DateTime          @updatedAt
+}
+
+enum PurchaseOrderStatus {
+  DRAFT
+  PENDING_APPROVAL
+  APPROVED
+  SENT
+  PARTIALLY_RECEIVED
+  RECEIVED
+  CANCELLED
+}
+
+model PurchaseOrder {
+  id            String              @id @default(cuid())
+  number        String              @unique
+  supplierId    String
+  supplier      Supplier            @relation(fields: [supplierId], references: [id])
+  warehouseId   String
+  status        PurchaseOrderStatus @default(DRAFT)
+  totalCents    Int                 @default(0)
+  importCostCents Int               @default(0)
+  createdById   String?
+  approvedById  String?
+  approvedAt    DateTime?
+  expectedAt    DateTime?
+  notes         String?
+  createdAt     DateTime            @default(now())
+  updatedAt     DateTime            @updatedAt
+
+  lines         PurchaseOrderLine[]
+}
+
+model PurchaseOrderLine {
+  id              String         @id @default(cuid())
+  purchaseOrderId String
+  purchaseOrder   PurchaseOrder  @relation(fields: [purchaseOrderId], references: [id], onDelete: Cascade)
+  variantId       String
+  variant         ProductVariant @relation(fields: [variantId], references: [id])
+  quantity        Int
+  unitCostCents   Int
+  receivedQty     Int            @default(0)
+  damagedQty      Int            @default(0)
+}
+
+// ───────────────────────────── LIVE sessions ─────────────────────────────
+
+model LiveSession {
+  id          String    @id @default(cuid())
+  title       String
+  hostUserId  String?
+  host        User?     @relation("LiveHost", fields: [hostUserId], references: [id])
+  status      String    @default("SCHEDULED") // SCHEDULED | LIVE | ENDED
+  scheduledAt DateTime?
+  startedAt   DateTime?
+  endedAt     DateTime?
+  notes       String?
+  isSimulated Boolean   @default(false)
+  createdAt   DateTime  @default(now())
+
+  orders      Order[]
+  expenses    Expense[]
+  timeEntries TimeEntry[]
+  activity    LiveActivity[]
+}
+
+model LiveActivity {
+  id            String      @id @default(cuid())
+  liveSessionId String
+  liveSession   LiveSession @relation(fields: [liveSessionId], references: [id], onDelete: Cascade)
+  userId        String?
+  kind          String      // NOTE | PRODUCT_SHOWN | ISSUE
+  sku           String?
+  note          String
+  createdAt     DateTime    @default(now())
+}
+
+// ───────────────────────────── Orders ─────────────────────────────
+
+enum OrderInternalStatus {
+  AWAITING_PAYMENT     // TikTok UNPAID
+  ON_HOLD              // TikTok ON_HOLD or is_on_hold_order
+  READY_TO_FULFILL     // paid, eligible, inventory reserved, waiting for consolidation / finalize
+  IN_FULFILLMENT       // package(s) finalized, label and/or supplier dispatch in progress
+  SHIPPED              // carrier scan received
+  DELIVERED
+  COMPLETED
+  CANCELLED
+  NEEDS_ATTENTION      // cannot proceed automatically (unmapped SKU, oversold, ...)
+}
+
+model Order {
+  id                     String              @id @default(cuid())
+  shopId                 String
+  shop                   TikTokShop          @relation(fields: [shopId], references: [id])
+  tiktokOrderId          String              @unique
+  tiktokStatus           String
+  internalStatus         OrderInternalStatus
+  isOnHold               Boolean             @default(false)
+  // TikTok's update_time (unix seconds); stale snapshots are ignored (out-of-order protection).
+  tiktokUpdateTime       Int
+  tiktokCreateTime       Int
+  paidAt                 DateTime?
+  shipByDeadline         DateTime?
+  shippingType           String?             // TIKTOK | SELLER
+  tiktokWarehouseId      String?             // ship-from warehouse TikTok assigned to this order
+  deliveryOptionId       String?
+  buyerKey               String              // HMAC of buyer id + address; groups orders for consolidation, no PII
+  recipientEnc           String?             // encrypted recipient JSON, purged by retention job
+  recipientRegion        String?             // state only, for analytics
+  currency               String              @default("USD")
+  // Money (cents)
+  originalProductCents   Int                 @default(0)
+  sellerDiscountCents    Int                 @default(0)
+  platformDiscountCents  Int                 @default(0)
+  shippingFeeCents       Int                 @default(0) // paid by customer
+  taxCents               Int                 @default(0) // never revenue
+  totalCents             Int                 @default(0) // what the buyer paid (incl. tax)
+  saleType               String              @default("FIXED_PRICE") // FIXED_PRICE | AUCTION | UNKNOWN
+  liveSessionId          String?
+  liveSession            LiveSession?        @relation(fields: [liveSessionId], references: [id])
+  needsAttentionReason   String?
+  cancelReason           String?
+  cancelledAt            DateTime?
+  deliveredAt            DateTime?
+  isSimulated            Boolean             @default(false)
+  createdAt              DateTime            @default(now())
+  updatedAt              DateTime            @updatedAt
+
+  lines                  OrderLine[]
+  settlements            OrderSettlement[]
+  afterSaleCases         AfterSaleCase[]
+
+  @@index([internalStatus])
+  @@index([buyerKey])
+  @@index([shipByDeadline])
+  @@index([createdAt])
+}
+
+model OrderLine {
+  id                     String                @id @default(cuid())
+  orderId                String
+  order                  Order                 @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  tiktokLineItemId       String                @unique
+  tiktokSkuId            String?
+  tiktokPackageId        String?               // package TikTok currently assigns this line to
+  sku                    String?
+  variantId              String?
+  variant                ProductVariant?       @relation(fields: [variantId], references: [id])
+  productName            String
+  quantity               Int                   @default(1)
+  originalPriceCents     Int
+  salePriceCents         Int
+  sellerDiscountCents    Int                   @default(0)
+  platformDiscountCents  Int                   @default(0)
+  // Cost snapshot at sale time (wholesale + import), so later price changes don't rewrite history.
+  unitCostCents          Int                   @default(0)
+  status                 String                @default("ACTIVE") // ACTIVE | CANCELLED | RETURNED
+  packageId              String?
+  package                Package?              @relation(fields: [packageId], references: [id])
+  createdAt              DateTime              @default(now())
+
+  reservation            InventoryReservation?
+
+  @@index([packageId])
+  @@index([variantId])
+}
+
+// ───────────────────────────── Packages, labels, tracking ─────────────────────────────
+
+enum PackageStatus {
+  OPEN                  // collecting lines (consolidation window)
+  FINALIZED             // contents locked, ready for label
+  LABEL_PENDING_APPROVAL
+  LABEL_PURCHASED
+  SUPPLIER_NOTIFIED
+  SUPPLIER_ACKNOWLEDGED
+  PACKING
+  PACKED
+  AWAITING_COLLECTION
+  IN_TRANSIT
+  DELIVERED
+  DELAYED
+  LOST
+  RETURNED
+  CANCELLED
+  EXCEPTION
+}
+
+enum LabelState {
+  NONE
+  IN_FLIGHT             // purchase request sent, outcome unknown until response
+  PURCHASED
+  FAILED                // confirmed NOT purchased -> safe to retry
+  NEEDS_VERIFICATION    // timeout / ambiguous: must check TikTok before any retry
+}
+
+model Package {
+  id                   String        @id @default(cuid())
+  tiktokPackageId      String?       @unique
+  status               PackageStatus @default(OPEN)
+  buyerKey             String
+  shopId               String
+  warehouseId          String
+  warehouse            Warehouse     @relation(fields: [warehouseId], references: [id])
+  supplierId           String
+  supplier             Supplier      @relation(fields: [supplierId], references: [id])
+  liveSessionId        String?
+  weightGrams          Int?
+  lengthCm             Int?
+  widthCm              Int?
+  heightCm             Int?
+  shippingServiceId    String?
+  shippingServiceName  String?
+  shippingProvider     String?
+  trackingNumber       String?       @unique
+  labelState           LabelState    @default(NONE)
+  labelCostCents       Int?
+  labelChargedViaTikTok Boolean      @default(true) // TikTok Shipping label charges are deducted in settlement
+  labelStorageKey      String?
+  labelPurchasedAt     DateTime?
+  shipByDeadline       DateTime?
+  finalizeAfter        DateTime?     // consolidation window end
+  finalizedAt          DateTime?
+  lastTrackingAt       DateTime?
+  inTransitAt          DateTime?
+  deliveredAt          DateTime?
+  exceptionReason      String?
+  isSimulated          Boolean       @default(false)
+  version              Int           @default(0)
+  createdAt            DateTime      @default(now())
+  updatedAt            DateTime      @updatedAt
+
+  lines                OrderLine[]
+  labelAttempts        LabelPurchaseAttempt[]
+  trackingEvents       TrackingEvent[]
+  assignment           FulfillmentAssignment?
+
+  @@index([status])
+  @@index([buyerKey, warehouseId, status])
+  @@index([shipByDeadline])
+}
+
+model LabelPurchaseAttempt {
+  id              String    @id @default(cuid())
+  packageId       String
+  package         Package   @relation(fields: [packageId], references: [id])
+  attemptNumber   Int
+  state           String    // STARTED | SUCCEEDED | FAILED | TIMEOUT | RECOVERED
+  simulated       Boolean   @default(false)
+  costCents       Int?
+  externalRef     String?
+  error           String?
+  startedAt       DateTime  @default(now())
+  finishedAt      DateTime?
+  // Set to packageId when the attempt SUCCEEDED or was RECOVERED. Unique => one paid label per package.
+  successMarker   String?   @unique
+
+  @@unique([packageId, attemptNumber])
+}
+
+model TrackingEvent {
+  id           String   @id @default(cuid())
+  packageId    String
+  package      Package  @relation(fields: [packageId], references: [id], onDelete: Cascade)
+  occurredAt   DateTime
+  status       String   // normalized: LABEL_CREATED | PICKED_UP | IN_TRANSIT | OUT_FOR_DELIVERY | DELIVERED | EXCEPTION | RETURNED
+  description  String
+  location     String?  // city/state only
+  source       String   // TIKTOK | CARRIER | SIMULATED
+  createdAt    DateTime @default(now())
+
+  @@unique([packageId, occurredAt, status])
+}
+
+// ───────────────────────────── Supplier fulfillment ─────────────────────────────
+
+enum AssignmentStatus {
+  PENDING          // waiting for label / approval
+  SENT
+  ACKNOWLEDGED
+  PACKING
+  PACKED
+  HANDED_OFF       // supplier says carrier has it; real scan still required for SHIPPED
+  REJECTED
+  FAILED
+  CANCELLED
+}
+
+model FulfillmentAssignment {
+  id              String           @id @default(cuid())
+  packageId       String           @unique
+  package         Package          @relation(fields: [packageId], references: [id])
+  supplierId      String
+  supplier        Supplier         @relation(fields: [supplierId], references: [id])
+  status          AssignmentStatus @default(PENDING)
+  method          SupplierIntegrationMethod
+  externalRef     String?
+  sentAt          DateTime?
+  acknowledgedAt  DateTime?
+  ackDueAt        DateTime?
+  packedAt        DateTime?
+  handedOffAt     DateTime?
+  rejectionReason String?
+  dispatchAttempts Int             @default(0)
+  isSimulated     Boolean          @default(false)
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+
+  issues          FulfillmentIssue[]
+  evidence        FulfillmentEvidence[]
+
+  @@index([supplierId, status])
+}
+
+model FulfillmentIssue {
+  id            String                @id @default(cuid())
+  assignmentId  String
+  assignment    FulfillmentAssignment @relation(fields: [assignmentId], references: [id], onDelete: Cascade)
+  type          String                // OUT_OF_STOCK | DAMAGED | WRONG_ITEM | LABEL_PROBLEM | OTHER
+  sku           String?
+  description   String
+  reportedById  String?
+  resolvedAt    DateTime?
+  resolution    String?
+  createdAt     DateTime              @default(now())
+}
+
+model FulfillmentEvidence {
+  id            String                @id @default(cuid())
+  assignmentId  String
+  assignment    FulfillmentAssignment @relation(fields: [assignmentId], references: [id], onDelete: Cascade)
+  kind          String                // PHOTO | SCAN | NOTE
+  storageKey    String?
+  note          String?
+  uploadedById  String?
+  createdAt     DateTime              @default(now())
+}
+
+// ───────────────────────────── After-sales ─────────────────────────────
+
+model AfterSaleCase {
+  id                      String    @id @default(cuid())
+  orderId                 String
+  order                   Order     @relation(fields: [orderId], references: [id])
+  externalId              String?   @unique // TikTok cancellation / return id
+  type                    String    // CANCELLATION | REFUND_ONLY | RETURN_AND_REFUND | REPLACEMENT | LOST_PACKAGE | DAMAGED | DISPUTE
+  status                  String    // OPEN | AWAITING_OWNER | AWAITING_TIKTOK | AWAITING_RETURN | INSPECTING | RESOLVED | REJECTED
+  tiktokStatus            String?
+  reason                  String?
+  refundAmountCents       Int       @default(0)
+  returnShippingCostCents Int       @default(0)
+  requiresOwnerDecision   Boolean   @default(false)
+  decidedById             String?
+  decidedAt               DateTime?
+  inspectionResult        String?   // RESTOCK | DAMAGED
+  createdAt               DateTime  @default(now())
+  updatedAt               DateTime  @updatedAt
+
+  reimbursements          SupplierReimbursement[]
+}
+
+model SupplierReimbursement {
+  id          String         @id @default(cuid())
+  supplierId  String
+  supplier    Supplier       @relation(fields: [supplierId], references: [id])
+  caseId      String?
+  case        AfterSaleCase? @relation(fields: [caseId], references: [id])
+  amountCents Int
+  status      String         @default("CLAIMED") // CLAIMED | APPROVED | PAID | DENIED
+  reason      String
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+}
+
+// ───────────────────────────── Finance ─────────────────────────────
+
+model FinanceStatement {
+  id                   String   @id @default(cuid())
+  tiktokStatementId    String   @unique
+  statementTime        DateTime
+  currency             String   @default("USD")
+  revenueCents         Int
+  feeCents             Int
+  adjustmentCents      Int      @default(0)
+  shippingCostCents    Int      @default(0)
+  settlementCents      Int
+  paymentStatus        String?  // PAID | PROCESSING | FAILED
+  paymentId            String?
+  isSimulated          Boolean  @default(false)
+  createdAt            DateTime @default(now())
+}
+
+// Per-order settlement lines from TikTok statement transactions (authoritative realized amounts).
+model OrderSettlement {
+  id                  String   @id @default(cuid())
+  orderId             String
+  order               Order    @relation(fields: [orderId], references: [id])
+  externalTxnId       String
+  statementId         String?
+  revenueCents        Int      @default(0)
+  referralFeeCents    Int      @default(0)
+  transactionFeeCents Int      @default(0)
+  otherFeeCents       Int      @default(0)
+  shippingCostCents   Int      @default(0) // label / shipping deducted by TikTok
+  refundCents         Int      @default(0)
+  adjustmentCents     Int      @default(0)
+  netSettlementCents  Int
+  settledAt           DateTime
+  isSimulated         Boolean  @default(false)
+  createdAt           DateTime @default(now())
+
+  @@unique([orderId, externalTxnId])
+}
+
+model Expense {
+  id            String       @id @default(cuid())
+  category      String       // LABOR | SOFTWARE | PACKAGING | IMPORT | RETURN_SHIPPING | OTHER
+  amountCents   Int
+  incurredOn    DateTime
+  description   String
+  liveSessionId String?
+  liveSession   LiveSession? @relation(fields: [liveSessionId], references: [id])
+  supplierId    String?
+  createdById   String?
+  createdAt     DateTime     @default(now())
+}
+
+model TimeEntry {
+  id              String       @id @default(cuid())
+  userId          String
+  user            User         @relation(fields: [userId], references: [id])
+  clockIn         DateTime
+  clockOut        DateTime?
+  hourlyRateCents Int
+  liveSessionId   String?
+  liveSession     LiveSession? @relation(fields: [liveSessionId], references: [id])
+  note            String?
+  createdAt       DateTime     @default(now())
+
+  @@index([userId, clockIn])
+}
+
+model Shift {
+  id         String   @id @default(cuid())
+  userId     String
+  startsAt   DateTime
+  endsAt     DateTime
+  role       String
+  note       String?
+  assignedBy String?
+  createdAt  DateTime @default(now())
+}
+
+// ───────────────────────────── Notifications ─────────────────────────────
+
+model Notification {
+  id          String    @id @default(cuid())
+  type        String
+  severity    String    // INFO | WARNING | CRITICAL
+  title       String
+  body        String
+  entityType  String?
+  entityId    String?
+  audience    Role[]    @default([OWNER, MANAGER])
+  dedupeKey   String?   @unique
+  readAt      DateTime?
+  emailedAt   DateTime?
+  createdAt   DateTime  @default(now())
+
+  @@index([createdAt])
+  @@index([readAt])
+}
+
+// ───────────────────────────── Infrastructure ─────────────────────────────
+
+// Warehouses as reported by TikTok (GET warehouses). Linked to a physical Warehouse by tiktokWarehouseId.
+model TikTokWarehouse {
+  id             String   @id // TikTok warehouse id
+  shopId         String
+  name           String
+  type           String?  // SALES_WAREHOUSE | RETURN_WAREHOUSE
+  isDefault      Boolean  @default(false)
+  effectStatus   String?
+  addressSummary String?  // city, state only
+  syncedAt       DateTime @default(now())
+}
+
+// State store for the sandbox/mock TikTok client (DEMO mode, tests, simulation).
+model SandboxRecord {
+  id        String   @id @default(cuid())
+  kind      String
+  key       String
+  data      Json
+  updatedAt DateTime @updatedAt
+
+  @@unique([kind, key])
+}
+
+// Private object storage when STORAGE_DRIVER=database. Content is AES-256-GCM encrypted.
+model StoredObject {
+  key         String   @id
+  contentType String
+  dataEnc     Bytes
+  sizeBytes   Int
+  createdAt   DateTime @default(now())
+}
