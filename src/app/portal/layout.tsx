@@ -16,6 +16,10 @@ export default async function PortalLayout({ children }: { children: React.React
           <span className="font-[family-name:var(--font-display)] text-xl tracking-[0.1em] metal">BidOnIce</span>
           <span className="ml-3 text-xs uppercase tracking-[0.3em] text-silver-2">Fulfillment portal</span>
         </Link>
+        <nav className="flex gap-3 text-xs text-silver-2 sm:gap-4">
+          <Link href="/portal" className="hover:text-paper">Assignments</Link>
+          <Link href="/portal/stock" className="hover:text-paper">Stock</Link>
+        </nav>
         <div className="flex items-center gap-3 text-xs text-silver-2">
           <span>{supplier?.name ?? "Unlinked account"} · {user.name}</span>
           <form action={logout}><button className="underline">Sign out</button></form>

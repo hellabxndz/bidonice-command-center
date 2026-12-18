@@ -5,6 +5,7 @@ import { clock } from "@/lib/clock";
 import { audit } from "@/lib/audit";
 import { formAction, zCents, zId, zInt } from "@/lib/actions";
 import { auctionBlockReason } from "@/server/products/auction-policy";
+import { setDropship, setOwned } from "@/server/inventory/dropship";
 
 const CATEGORIES = ["TENNIS_BRACELET", "TENNIS_CHAIN", "CUBAN_CHAIN", "PENDANT", "RING", "EARRINGS", "OTHER"] as const;
 
@@ -89,4 +90,16 @@ export const setAuctionEligibility = formAction("auction.confirm", z.object({
   await prisma.product.update({ where: { id: p.id }, data: { auctionEligibility: i.decision, auctionEligibilityNote: i.evidence ?? null, auctionConfirmedById: user.id, auctionConfirmedAt: clock.now() } });
   await audit({ actorUserId: user.id, action: "product.auction_eligibility", entityType: "Product", entityId: p.id, metadata: { decision: i.decision, evidence: i.evidence } });
   return "Auction eligibility updated.";
+}, { path: "/products" });
+
+// ── Dropship mode (owner): sell a SKU from a supplier's stock instead of owned stock ──
+export const setDropshipAction = formAction("suppliers.manage", z.object({ variantId: zId, link: z.string().regex(/^[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+$/, "Choose a supplier item and warehouse") }), async (i, user) => {
+  const [catalogItemId, warehouseId] = i.link.split(":");
+  await setDropship(user.id, { variantId: i.variantId, catalogItemId, warehouseId });
+  return "SKU now sells from the supplier's stock (dropship). Keep the supplier's stock count current.";
+}, { path: "/products" });
+
+export const setOwnedAction = formAction("suppliers.manage", z.object({ variantId: zId }), async (i, user) => {
+  await setOwned(user.id, i.variantId);
+  return "SKU switched to owned inventory. Receive stock through a purchase order before selling it.";
 }, { path: "/products" });

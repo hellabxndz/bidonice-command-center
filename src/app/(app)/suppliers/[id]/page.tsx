@@ -4,7 +4,9 @@ import { requirePage } from "@/lib/auth/server";
 import { can } from "@/lib/auth/rbac";
 import { formatCents } from "@/lib/money";
 import { Card, PageHeader, StatusBadge, Table, Td, Flash, Input, Select, Textarea, Button, Badge, fmtDate } from "@/components/ui";
-import { addCatalogItem, addInspection, addPortalUser, addWarehouse, approveWarehouse, updateIntegration, updateSupplier } from "../actions";
+import { addCatalogItem, addInspection, addPortalUser, addWarehouse, approveWarehouse, updateIntegration, updateStockAction, updateSupplier } from "../actions";
+import { clock } from "@/lib/clock";
+import { DROPSHIP_STALE_AFTER_MS } from "@/server/inventory/dropship";
 
 export const dynamic = "force-dynamic";
 const c = (v: number) => (v / 100).toFixed(2);
@@ -13,10 +15,11 @@ export default async function SupplierDetail({ params, searchParams }: { params:
   const user = await requirePage("suppliers.view");
   const { id } = await params;
   const sp = await searchParams;
-  const s = await prisma.supplier.findUnique({ where: { id }, include: { warehouses: true, catalog: { orderBy: { supplierSku: "asc" } }, inspections: { orderBy: { inspectedAt: "desc" }, take: 10 }, users: { select: { id: true, name: true, email: true, active: true } }, reimbursements: { orderBy: { createdAt: "desc" }, take: 10 } } });
+  const s = await prisma.supplier.findUnique({ where: { id }, include: { warehouses: true, catalog: { orderBy: { supplierSku: "asc" }, include: { variants: { where: { fulfillmentType: "DROPSHIP" }, select: { sku: true } } } }, inspections: { orderBy: { inspectedAt: "desc" }, take: 10 }, users: { select: { id: true, name: true, email: true, active: true } }, reimbursements: { orderBy: { createdAt: "desc" }, take: 10 } } });
   if (!s) notFound();
   const manage = can(user.role, "suppliers.manage");
   const costs = can(user.role, "costs.view");
+  const canStock = can(user.role, "inventory.manage");
   const ttWarehouses = await prisma.tikTokWarehouse.findMany();
   const stats = await prisma.fulfillmentAssignment.groupBy({ by: ["status"], where: { supplierId: s.id }, _count: true });
   const owned = await prisma.inventoryBalance.aggregate({ where: { warehouse: { supplierId: s.id } }, _sum: { onHand: true, reserved: true } });
@@ -109,9 +112,31 @@ export default async function SupplierDetail({ params, searchParams }: { params:
       </Card>
 
       <div className="mt-4 grid gap-4 lg:grid-cols-2">
-        <Card title="Wholesale catalog (supplier-reported — not owned stock)">
-          <Table head={["Supplier SKU", "Name", ...(costs ? ["Wholesale"] : []), "Reported stock"]}>
-            {s.catalog.map((ci) => <tr key={ci.id}><Td className="font-mono text-xs">{ci.supplierSku}</Td><Td>{ci.name}</Td>{costs ? <Td className="num">{formatCents(ci.wholesaleCostCents)}</Td> : null}<Td className="text-mute">{ci.supplierReportedStock ?? "—"}</Td></tr>)}
+        <Card title="Wholesale catalog (supplier's stock — not owned)">
+          <p className="mb-2 text-xs text-silver-2">Items linked to a <b>dropship</b> SKU are sold from this stock count. Keep it current (here, the supplier portal or the supplier&apos;s webhook); unknown stock sells nothing.</p>
+          <Table head={["Supplier SKU", "Name", ...(costs ? ["Wholesale"] : []), "Dropship SKU", "Supplier stock", "Updated", ...(canStock ? ["Set stock"] : [])]}>
+            {s.catalog.map((ci) => {
+              const stale = ci.variants.length > 0 && (!ci.stockUpdatedAt || clock.ms() - ci.stockUpdatedAt.getTime() > DROPSHIP_STALE_AFTER_MS);
+              return (
+                <tr key={ci.id}>
+                  <Td className="font-mono text-xs">{ci.supplierSku}</Td>
+                  <Td>{ci.name}</Td>
+                  {costs ? <Td className="num">{formatCents(ci.wholesaleCostCents)}</Td> : null}
+                  <Td>{ci.variants.length ? <Badge tone="info">{ci.variants.map((v) => v.sku).join(", ")}</Badge> : <span className="text-mute">—</span>}</Td>
+                  <Td>{ci.supplierReportedStock ?? <span className="text-mute">unknown</span>}</Td>
+                  <Td className={`text-xs ${stale ? "text-warn" : "text-mute"}`}>{ci.stockUpdatedAt ? fmtDate(ci.stockUpdatedAt) : "never"}{stale ? " · stale" : ""}</Td>
+                  {canStock ? (
+                    <Td>
+                      <form action={updateStockAction} className="flex gap-1">
+                        <input type="hidden" name="supplierId" value={s.id} /><input type="hidden" name="catalogItemId" value={ci.id} />
+                        <input name="quantity" inputMode="numeric" defaultValue={ci.supplierReportedStock ?? ""} className="w-16 rounded border hairline bg-ink px-2 py-1 text-xs" aria-label="Stock" />
+                        <button className="text-xs underline">Save</button>
+                      </form>
+                    </Td>
+                  ) : null}
+                </tr>
+              );
+            })}
           </Table>
           {manage ? (
             <form action={addCatalogItem} className="mt-3 grid gap-2 sm:grid-cols-5 sm:items-end">

@@ -358,6 +358,7 @@ model Warehouse {
   createdAt           DateTime  @default(now())
 
   balances            InventoryBalance[]
+  dropshipVariants    ProductVariant[]     @relation("DropshipWarehouse")
   packages            Package[]
 }
 
@@ -370,7 +371,9 @@ model SupplierCatalogItem {
   category              String?
   wholesaleCostCents    Int
   // Stock the supplier *reports* for sale. This is NOT BidOnIce-owned inventory.
+  // For a DROPSHIP variant it is the sellable quantity (mirrored into a supplier-stock balance).
   supplierReportedStock Int?
+  stockUpdatedAt        DateTime?
   attributes            Json?
   updatedAt             DateTime @updatedAt
 
@@ -424,6 +427,11 @@ model Product {
   variants                 ProductVariant[]
 }
 
+enum FulfillmentType {
+  OWNED
+  DROPSHIP
+}
+
 model ProductVariant {
   id                     String               @id @default(cuid())
   productId              String
@@ -448,6 +456,11 @@ model ProductVariant {
   supplierCatalogItemId  String?
   supplierCatalogItem    SupplierCatalogItem? @relation(fields: [supplierCatalogItemId], references: [id])
   lowStockThreshold      Int                  @default(5)
+  // OWNED: BidOnIce-owned stock. DROPSHIP: sold from a supplier's stock (linked catalog item),
+  // shipped from that supplier's warehouse; never counted as owned inventory.
+  fulfillmentType        FulfillmentType      @default(OWNED)
+  dropshipWarehouseId    String?
+  dropshipWarehouse      Warehouse?           @relation("DropshipWarehouse", fields: [dropshipWarehouseId], references: [id])
   imageUrl               String?
   active                 Boolean              @default(true)
   createdAt              DateTime             @default(now())

@@ -14,14 +14,16 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
   const user = await requirePage("inventory.view");
   const sp = await searchParams;
   const showCosts = can(user.role, "costs.view");
-  const [balances, pos, recs, suppliers, warehouses, variants] = await Promise.all([
+  let [balances, pos, recs, suppliers, warehouses, variants] = await Promise.all([
     prisma.inventoryBalance.findMany({ include: { variant: true, warehouse: { include: { supplier: { select: { name: true } } } } }, orderBy: [{ variant: { sku: "asc" } }] }),
     prisma.purchaseOrder.findMany({ include: { supplier: { select: { name: true } }, lines: { include: { variant: { select: { sku: true } } } } }, orderBy: { createdAt: "desc" }, take: 20 }),
     restockRecommendations(),
     prisma.supplier.findMany({ where: { active: true }, select: { id: true, name: true } }),
     prisma.warehouse.findMany({ where: { active: true }, select: { id: true, name: true } }),
-    prisma.productVariant.findMany({ where: { active: true }, select: { id: true, sku: true }, orderBy: { sku: "asc" } }),
+    prisma.productVariant.findMany({ where: { active: true, fulfillmentType: "OWNED" }, select: { id: true, sku: true }, orderBy: { sku: "asc" } }),
   ]);
+  const dropship = balances.filter((b) => b.variant.fulfillmentType === "DROPSHIP" && b.warehouseId === b.variant.dropshipWarehouseId);
+  balances = balances.filter((b) => b.variant.fulfillmentType === "OWNED");
   const value = showCosts ? await inventoryValuation() : null;
   const tot = balances.reduce((a, b) => ({ onHand: a.onHand + b.onHand, reserved: a.reserved + b.reserved, inTransit: a.inTransit + b.inTransit, damaged: a.damaged + b.damaged, returned: a.returned + b.returned, sold: a.sold + b.sold }), { onHand: 0, reserved: 0, inTransit: 0, damaged: 0, returned: 0, sold: 0 });
 
@@ -52,6 +54,23 @@ export default async function InventoryPage({ searchParams }: { searchParams: Pr
           ))}
         </Table>
       </Card>
+
+      {dropship.length ? (
+        <Card title="Supplier stock — dropship SKUs (not owned)" className="mt-6">
+          <p className="mb-2 text-xs text-silver-2">Mirrors each supplier&apos;s reported count. Reservations protect it from overselling, but it is the supplier&apos;s stock: update counts on the supplier page, the supplier portal or the supplier&apos;s webhook.</p>
+          <Table head={["SKU", "Supplier warehouse", "Supplier stock", "Reserved", "Available", "Shipped"]}>
+            {dropship.map((b) => (
+              <tr key={b.id}>
+                <Td className="font-mono text-xs">{b.variant.sku}</Td>
+                <Td className="text-xs">{b.warehouse.name}<span className="block text-mute">{b.warehouse.supplier.name}</span></Td>
+                <Td className="num">{b.onHand}</Td><Td className="num">{b.reserved}</Td>
+                <Td className={`num ${b.onHand - b.reserved <= b.variant.lowStockThreshold ? "text-warn" : ""}`}>{b.onHand - b.reserved}</Td>
+                <Td className="num">{b.sold}</Td>
+              </tr>
+            ))}
+          </Table>
+        </Card>
+      ) : null}
 
       <div className="mt-6 grid gap-4 lg:grid-cols-2">
         <Card title="Restock recommendations (suggestions only)">

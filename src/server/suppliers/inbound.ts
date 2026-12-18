@@ -6,11 +6,14 @@ import { audit } from "@/lib/audit";
 import { ForbiddenError, PermanentError } from "@/lib/errors";
 import { signSupplierBody } from "./adapter";
 import { applySupplierAction, reportFulfillmentIssue } from "./dispatch";
+import { updateSupplierStock } from "../inventory/dropship";
 
 const Event = z.object({
   eventId: z.string().min(1).max(128),
-  assignmentId: z.string().min(1).max(64),
-  action: z.enum(["ACKNOWLEDGE", "START_PACKING", "PACKED", "HANDED_OFF", "REJECT", "ISSUE"]),
+  assignmentId: z.string().min(1).max(64).optional(),
+  action: z.enum(["ACKNOWLEDGE", "START_PACKING", "PACKED", "HANDED_OFF", "REJECT", "ISSUE", "STOCK_UPDATE"]),
+  // STOCK_UPDATE (dropship): the supplier's current sellable quantity per supplier SKU.
+  stock: z.array(z.object({ supplierSku: z.string().min(1).max(64), quantity: z.number().int().min(0).max(1_000_000) })).max(500).optional(),
   note: z.string().max(300).optional(),
   issue: z.object({ type: z.enum(["OUT_OF_STOCK", "DAMAGED", "WRONG_ITEM", "LABEL_PROBLEM", "OTHER"]), sku: z.string().max(64).optional(), description: z.string().min(3).max(1000) }).optional(),
 });
@@ -36,23 +39,35 @@ export async function ingestSupplierWebhook(slug: string, rawBody: string, ts: s
   } catch {
     return { status: 400, body: { ok: false, error: "invalid payload" } };
   }
+  if (ev.action === "STOCK_UPDATE" ? !ev.stock?.length : !ev.assignmentId) return { status: 400, body: { ok: false, error: ev.action === "STOCK_UPDATE" ? "stock entries required" : "assignmentId required" } };
   const source = `SUPPLIER:${slug}`;
   try {
-    await prisma.webhookEvent.create({ data: { source, dedupeKey: ev.eventId, eventType: ev.action, payload: { assignmentId: ev.assignmentId, action: ev.action, hash: sha256Hex(rawBody) } as Prisma.InputJsonValue } });
+    await prisma.webhookEvent.create({ data: { source, dedupeKey: ev.eventId, eventType: ev.action, payload: { assignmentId: ev.assignmentId ?? null, action: ev.action, hash: sha256Hex(rawBody) } as Prisma.InputJsonValue } });
   } catch (e) {
     if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002") return { status: 200, body: { ok: true, duplicate: true } };
     throw e;
   }
   const actor = { supplierId: supplier.id, via: "WEBHOOK" as const };
   try {
-    if (ev.action === "ISSUE") {
+    let unknownSkus: string[] = [];
+    if (ev.action === "STOCK_UPDATE") {
+      // Scoped to this supplier's own catalog; unknown SKUs are reported back, not created.
+      for (const row of ev.stock!) {
+        try {
+          await updateSupplierStock({ supplierId: supplier.id, supplierSku: row.supplierSku, quantity: row.quantity, via: "WEBHOOK" });
+        } catch (e) {
+          if (e instanceof ForbiddenError) unknownSkus.push(row.supplierSku);
+          else throw e;
+        }
+      }
+    } else if (ev.action === "ISSUE") {
       if (!ev.issue) throw new PermanentError("issue details required");
-      await reportFulfillmentIssue(ev.assignmentId, actor, ev.issue);
+      await reportFulfillmentIssue(ev.assignmentId!, actor, ev.issue);
     } else {
-      await applySupplierAction(ev.assignmentId, actor, ev.action, ev.note);
+      await applySupplierAction(ev.assignmentId!, actor, ev.action, ev.note);
     }
     await prisma.webhookEvent.updateMany({ where: { source, dedupeKey: ev.eventId }, data: { status: "PROCESSED", processedAt: clock.now() } });
-    return { status: 200, body: { ok: true } };
+    return { status: 200, body: unknownSkus.length ? { ok: true, unknownSkus } : { ok: true } };
   } catch (e) {
     if (!(e instanceof ForbiddenError) && !(e instanceof PermanentError)) {
       // Transient failure: forget the event so the supplier's retry is processed.

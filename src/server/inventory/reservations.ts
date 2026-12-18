@@ -18,8 +18,12 @@ export async function tryReserve(tx: Tx, args: { orderLineId: string; variantId:
 
 /** Candidate warehouses with enough available stock, best first. */
 export async function candidateWarehouses(tx: Tx, variantId: string, quantity: number, opts: { requiredWarehouseId?: string | null; preferredSupplierId?: string | null }) {
+  const variant = await tx.productVariant.findUnique({ where: { id: variantId }, select: { fulfillmentType: true, dropshipWarehouseId: true } });
+  // DROPSHIP: only the supplier's linked warehouse sells this SKU (its balance mirrors supplier stock).
+  const dropshipOnly = variant?.fulfillmentType === "DROPSHIP" ? (variant.dropshipWarehouseId ?? "__none__") : null;
+  if (dropshipOnly && opts.requiredWarehouseId && opts.requiredWarehouseId !== dropshipOnly) return [];
   const balances = await tx.inventoryBalance.findMany({
-    where: { variantId, warehouse: { active: true }, ...(opts.requiredWarehouseId ? { warehouseId: opts.requiredWarehouseId } : {}) },
+    where: { variantId, warehouse: { active: true }, ...(dropshipOnly ? { warehouseId: dropshipOnly } : opts.requiredWarehouseId ? { warehouseId: opts.requiredWarehouseId } : {}) },
     include: { warehouse: true },
   });
   return balances

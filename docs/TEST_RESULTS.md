@@ -1,13 +1,13 @@
 # Test results
 
-Run date: 2026-12-16 · Environment: local PostgreSQL 16, Node 22 · Command: `npm test`
+Run date: 2026-12-18 · Environment: local PostgreSQL 16, Node 22 · Command: `npm test`
 
 > All integration tests run against the **sandbox** TikTok gateway and simulated suppliers on a disposable
 > database. They prove the system's logic and safety rules. **They are not live production tests**: no real
 > TikTok API, label, carrier or supplier was contacted. Real-integration verification is in
 > `INTEGRATION_VERIFICATION_CHECKLIST.md`.
 
-**Result: 84 tests, 84 passed, 0 failed, across 7 files.**
+**Result: 93 tests, 93 passed, 0 failed, across 8 files.**
 
 ## Other checks
 
@@ -18,6 +18,7 @@ Run date: 2026-12-16 · Environment: local PostgreSQL 16, Node 22 · Command: `n
 | `prisma validate` / `migrate deploy` | OK; 4 migrations |
 | Playwright smoke test (production server) | all 10 sections + portal render with no errors; sandbox orders → consolidation; LIVE start; job run |
 | Playwright end-to-end (production server, DEMO) | simulated label → supplier portal label download (watermarked PDF, `no-store`) → acknowledge → packed → hand-off (AWAITING COLLECTION, not shipped) → simulated carrier scans → IN TRANSIT → DELIVERED; 4-order consolidated package delivered all 4 orders |
+| Playwright dropship flow (production build) | supplier catalog item → new SKU → Make dropship (cost taken from supplier) → supplier stock shown separately on Inventory → supplier updates count in portal Stock page (no prices shown) → count reflected on supplier page |
 | Mobile viewport (iPhone 13) | no horizontal overflow on Overview / Shipping |
 | Role isolation smoke test (real HTTP) | partner confined to /portal, foreign label/export → 404; host blocked from finance/orders/settings; anonymous API → 401 |
 | Client bundle scan | no secrets or server modules in `.next/static`; one client component |
@@ -44,6 +45,24 @@ Run date: 2026-12-16 · Environment: local PostgreSQL 16, Node 22 · Command: `n
 - ✅ SIMULATED 12-hour LIVE with 240 sales — passes every invariant
 - ✅ SIMULATED 12-hour LIVE with 240 sales — consolidates repeat buyers into multi-item packages
 
+### `tests/shipping.test.ts` (15)
+
+- ✅ shipping labels — generates a label after the consolidation window, stores the document privately and dispatches to the supplier
+- ✅ shipping labels — prevents duplicate label purchases under concurrency
+- ✅ shipping labels — timeout where TikTok actually bought the label → verified and recovered, never bought twice
+- ✅ shipping labels — timeout where nothing was bought → confirmed absent, then exactly one retry purchase
+- ✅ shipping labels — does not buy a label for an order cancelled during the consolidation window
+- ✅ shipping labels — cancellation after label purchase stops the supplier and raises a critical alert
+- ✅ package consolidation — combines one buyer's purchases during a LIVE into a single package after the LIVE ends
+- ✅ package consolidation — splits when TikTok does not list the packages as combinable
+- ✅ package consolidation — finalizes before the dispatch deadline even if the window would be longer
+- ✅ tracking and delivery — supplier handoff is not shipment; only a real carrier scan moves stock and status
+- ✅ tracking and delivery — confirms delivery from carrier tracking
+- ✅ tracking and delivery — flags stalled shipments as delayed, then possibly lost
+- ✅ automation modes and emergency pause — emergency pause stops label purchases without losing pending orders; resume completes them
+- ✅ automation modes and emergency pause — APPROVAL mode waits for the owner before buying a real label
+- ✅ automation modes and emergency pause — refuses AUTOPILOT until every readiness check passes
+
 ### `tests/operations.test.ts` (20)
 
 - ✅ supplier fulfillment — retries supplier outages with backoff, then succeeds without duplicate dispatch
@@ -67,24 +86,6 @@ Run date: 2026-12-16 · Environment: local PostgreSQL 16, Node 22 · Command: `n
 - ✅ authentication — deactivated users lose access immediately
 - ✅ authentication — does not reveal whether an email exists
 
-### `tests/shipping.test.ts` (15)
-
-- ✅ shipping labels — generates a label after the consolidation window, stores the document privately and dispatches to the supplier
-- ✅ shipping labels — prevents duplicate label purchases under concurrency
-- ✅ shipping labels — timeout where TikTok actually bought the label → verified and recovered, never bought twice
-- ✅ shipping labels — timeout where nothing was bought → confirmed absent, then exactly one retry purchase
-- ✅ shipping labels — does not buy a label for an order cancelled during the consolidation window
-- ✅ shipping labels — cancellation after label purchase stops the supplier and raises a critical alert
-- ✅ package consolidation — combines one buyer's purchases during a LIVE into a single package after the LIVE ends
-- ✅ package consolidation — splits when TikTok does not list the packages as combinable
-- ✅ package consolidation — finalizes before the dispatch deadline even if the window would be longer
-- ✅ tracking and delivery — supplier handoff is not shipment; only a real carrier scan moves stock and status
-- ✅ tracking and delivery — confirms delivery from carrier tracking
-- ✅ tracking and delivery — flags stalled shipments as delayed, then possibly lost
-- ✅ automation modes and emergency pause — emergency pause stops label purchases without losing pending orders; resume completes them
-- ✅ automation modes and emergency pause — APPROVAL mode waits for the owner before buying a real label
-- ✅ automation modes and emergency pause — refuses AUTOPILOT until every readiness check passes
-
 ### `tests/ui-services.test.ts` (7)
 
 - ✅ owner approval decisions — approving wakes the parked job and buys exactly one label
@@ -94,6 +95,18 @@ Run date: 2026-12-16 · Environment: local PostgreSQL 16, Node 22 · Command: `n
 - ✅ label access — scopes label downloads to the assigned, approved supplier and audits every access
 - ✅ label access — real (non-simulated) labels are withheld from suppliers not approved for customer data
 - ✅ DEMO data generator — creates simulated orders through the real ingest path, and only in DEMO mode
+
+### `tests/dropship.test.ts` (9)
+
+- ✅ dropship mode — links the SKU to the supplier item, takes the supplier's cost, and sells nothing while stock is unknown
+- ✅ dropship mode — never sells more than the supplier reports
+- ✅ dropship mode — never takes away units already committed when the supplier count drops, and alerts
+- ✅ dropship mode — fulfils from the supplier's warehouse and ships only on a carrier scan
+- ✅ dropship mode — keeps supplier stock out of owned inventory: valuation, purchase orders and restock
+- ✅ dropship mode — allows one dropship SKU per supplier item, and refuses SKUs that still hold owned stock
+- ✅ dropship mode — switching back to owned drops the supplier's quantity
+- ✅ dropship mode — suppliers can update only their own stock (portal scoping and signed webhook)
+- ✅ dropship mode — warns when a dropship item's stock count is more than a day old
 
 ### `tests/orders.test.ts` (10)
 

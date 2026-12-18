@@ -6,6 +6,7 @@ import { ForbiddenError } from "@/lib/errors";
 import type { SessionUser } from "@/lib/auth/session-core";
 import { addFulfillmentEvidence, applySupplierAction, reportFulfillmentIssue, type SupplierActor } from "@/server/suppliers/dispatch";
 import { storage } from "@/server/storage";
+import { updateSupplierStock } from "@/server/inventory/dropship";
 
 function actor(user: SessionUser): SupplierActor {
   if (!user.supplierId) throw new ForbiddenError("Portal account is not linked to a supplier");
@@ -42,3 +43,10 @@ export const portalEvidenceAction = formAction("portal.access", z.object({ id: z
   await addFulfillmentEvidence(i.id, a, { kind: i.kind, storageKey, note: i.note });
   return "Evidence saved.";
 }, { path: (i) => `/portal/assignments/${i.id}` });
+
+export const portalStockAction = formAction("portal.access", z.object({ catalogItemId: zId, quantity: z.coerce.number().int().min(0).max(1_000_000) }), async (i, user) => {
+  const a = actor(user);
+  // Scoped to the partner's own supplier: another supplier's item is "not found".
+  await updateSupplierStock({ catalogItemId: i.catalogItemId, supplierId: a.supplierId, quantity: i.quantity, actorUserId: user.id, via: "PORTAL" });
+  return "Stock updated. Thank you — BidOnIce only sells what you report as available.";
+}, { path: "/portal/stock" });

@@ -52,6 +52,30 @@ the owner records their written authorization and completes the steps below.
 8. **Activate:** set status **ACTIVE**. (The app refuses ACTIVE without confirmed authorization.)
 9. **Quality:** record inspections on the supplier page; review rejection/issue rates monthly.
 
+## Dropship mode (selling the supplier's stock)
+
+Use this when you sell items the supplier stocks and ships, instead of stock you bought.
+
+1. **Agreement first.** In writing: the supplier allows you to resell these items, ships within TikTok's
+   handling time (dispatch within 2 business days; delivered within about 6), uses plain packaging with
+   no supplier branding or invoices, keeps stock counts current, and permits use of their product photos.
+   The supplier must ship from a **US warehouse** registered as your warehouse in TikTok Seller Center.
+2. **Catalog:** on the supplier's page add each item (supplier SKU, name, wholesale price, current stock).
+3. **Product & SKU:** create the product and SKU on Products (your price and minimum price), then
+   **Owned or dropship → Make dropship**, choosing the supplier item and warehouse. The SKU takes the
+   supplier's wholesale price as its cost. One SKU per supplier item.
+4. **Stock:** BidOnIce only sells up to the supplier's reported count; unknown counts sell nothing.
+   Counts can be updated on the supplier page, by the supplier in the portal (**Stock**), or by their
+   system with a signed `STOCK_UPDATE` webhook:
+   `{ "eventId": "unique", "action": "STOCK_UPDATE", "stock": [{ "supplierSku": "EV-123", "quantity": 12 }] }`
+   (unknown SKUs are returned as `unknownSkus`). You are alerted if a count drops below orders already
+   committed, and when a dropship item's count is more than 24 hours old.
+5. Supplier stock never counts as owned inventory: it is excluded from inventory value, purchase orders
+   and restock suggestions. Switching a SKU back to **owned** drops the supplier's quantity.
+
+Auction note: TikTok does not allow moissanite or other diamond simulants (which includes CZ) in LIVE
+auctions, and new fashion jewelry is not an eligible auction category. Sell such items at fixed price in LIVE.
+
 ## Operating rules communicated to the supplier
 
 - Pack exactly the listed SKUs/quantities into one package; attach only the provided label.

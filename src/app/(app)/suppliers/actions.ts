@@ -6,6 +6,7 @@ import { audit } from "@/lib/audit";
 import { encrypt, encryptJson, randomToken } from "@/lib/crypto";
 import { formAction, zBool, zCents, zId, zInt } from "@/lib/actions";
 import { hashPassword } from "@/lib/auth/password";
+import { updateSupplierStock } from "@/server/inventory/dropship";
 
 export const createSupplier = formAction("suppliers.manage", z.object({ name: z.string().min(2).max(120), contactName: z.string().max(120).optional(), email: z.string().email().optional().or(z.literal("")), phone: z.string().max(40).optional(), website: z.string().max(200).optional() }), async (i, user) => {
   const slug = i.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) + "-" + randomToken(3).toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -65,13 +66,22 @@ export const approveWarehouse = formAction("suppliers.manage", z.object({ suppli
 }, { path: (i) => `/suppliers/${i.supplierId}` });
 
 export const addCatalogItem = formAction("suppliers.manage", z.object({ supplierId: zId, supplierSku: z.string().min(1).max(64), name: z.string().min(2).max(200), category: z.string().max(40).optional(), wholesale: zCents, reportedStock: z.string().max(10).optional() }), async (i, user) => {
-  await prisma.supplierCatalogItem.upsert({
+  if (i.reportedStock && !/^\d+$/.test(i.reportedStock)) throw new Error("Reported stock must be a whole number.");
+  const item = await prisma.supplierCatalogItem.upsert({
     where: { supplierId_supplierSku: { supplierId: i.supplierId, supplierSku: i.supplierSku } },
-    create: { supplierId: i.supplierId, supplierSku: i.supplierSku, name: i.name, category: i.category, wholesaleCostCents: i.wholesale, supplierReportedStock: i.reportedStock ? Number(i.reportedStock) : null },
-    update: { name: i.name, category: i.category, wholesaleCostCents: i.wholesale, supplierReportedStock: i.reportedStock ? Number(i.reportedStock) : null },
+    create: { supplierId: i.supplierId, supplierSku: i.supplierSku, name: i.name, category: i.category, wholesaleCostCents: i.wholesale },
+    update: { name: i.name, category: i.category, wholesaleCostCents: i.wholesale },
   });
+  // A dropship SKU's cost follows the supplier's current wholesale price (new orders only; past order costs are snapshots).
+  await prisma.productVariant.updateMany({ where: { supplierCatalogItemId: item.id, fulfillmentType: "DROPSHIP" }, data: { wholesaleCostCents: i.wholesale } });
+  if (i.reportedStock) await updateSupplierStock({ catalogItemId: item.id, quantity: Number(i.reportedStock), actorUserId: user.id, via: "STAFF" });
   await audit({ actorUserId: user.id, action: "supplier.catalog_item", entityType: "Supplier", entityId: i.supplierId, metadata: { supplierSku: i.supplierSku } });
   return "Catalog item saved.";
+}, { path: (i) => `/suppliers/${i.supplierId}` });
+
+export const updateStockAction = formAction("inventory.manage", z.object({ supplierId: zId, catalogItemId: zId, quantity: zInt.pipe(z.number().min(0).max(1_000_000)) }), async (i, user) => {
+  const r = await updateSupplierStock({ catalogItemId: i.catalogItemId, supplierId: i.supplierId, quantity: i.quantity, actorUserId: user.id, via: "STAFF" });
+  return r.shortfalls ? "Stock saved — WARNING: it is now below units already committed to paid orders (see alerts)." : "Supplier stock updated.";
 }, { path: (i) => `/suppliers/${i.supplierId}` });
 
 export const addInspection = formAction("suppliers.manage", z.object({ supplierId: zId, inspectorName: z.string().min(2).max(80), result: z.enum(["PASS", "FAIL", "PARTIAL"]), unitsInspected: zInt.pipe(z.number().min(0)), defects: zInt.pipe(z.number().min(0)), notes: z.string().max(1000).optional() }), async (i, user) => {

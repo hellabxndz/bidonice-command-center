@@ -29,6 +29,13 @@ code alone.
 10. Owner E2E confirmation recorded in Settings after the checklist passes.
 11. A period of APPROVAL-mode operation with reconciliation reviewed daily (recommended ≥ 2 weeks).
 
+## Dropship
+
+- Written agreement with each dropship supplier (resale permission, US warehouse, TikTok handling time,
+  unbranded packaging, photo rights, timely stock updates). Supplier warehouse registered in Seller Center.
+- Confirm TikTok's current US fulfillment/dropshipping rules in Seller University before launch; the
+  official policy page found prohibits using TikTok shipping for sales made outside TikTok.
+
 ## Auctions
 
 12. Confirm LIVE auction eligibility for the account in Seller Center, then confirm each product's

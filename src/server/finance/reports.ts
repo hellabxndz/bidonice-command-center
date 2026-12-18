@@ -139,7 +139,7 @@ export async function laborCost(from: Date, to: Date): Promise<Cents> {
 
 /** Owned inventory value at landed cost (wholesale + import). Supplier catalog stock is excluded. */
 export async function inventoryValuation() {
-  const balances = await prisma.inventoryBalance.findMany({ include: { variant: { select: { wholesaleCostCents: true, importCostCents: true } } } });
+  const balances = await prisma.inventoryBalance.findMany({ where: { variant: { fulfillmentType: "OWNED" } }, include: { variant: { select: { wholesaleCostCents: true, importCostCents: true } } } });
   let available = 0;
   let reserved = 0;
   let inTransit = 0;

@@ -15,6 +15,7 @@ const PERIODIC: Array<{ type: string; everyMs: number; priority?: number; atUtcH
   { type: "aftersales.stale", everyMs: HOUR },
   { type: "tokens.maintenance", everyMs: HOUR },
   { type: "tiktok.inventory.push", everyMs: 30 * MINUTE, priority: 160 },
+  { type: "dropship.stale", everyMs: 6 * HOUR, priority: 170 },
   { type: "finance.sync", everyMs: 6 * HOUR, priority: 180 },
   { type: "maintenance.retention", everyMs: 24 * HOUR, priority: 250 },
   { type: "notifications.daily", everyMs: 24 * HOUR, priority: 200, atUtcHour: 13 },

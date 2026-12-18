@@ -12,6 +12,8 @@ import type { Role } from "@/generated/prisma/enums";
  */
 export async function createPurchaseOrder(userId: string, input: { supplierId: string; warehouseId: string; lines: Array<{ variantId: string; quantity: number; unitCostCents: number }>; importCostCents?: number; notes?: string }) {
   if (input.lines.length === 0 || input.lines.some((l) => l.quantity <= 0 || l.unitCostCents < 0)) throw new PermanentError("Invalid purchase order lines");
+  const dropship = await prisma.productVariant.findFirst({ where: { id: { in: input.lines.map((l) => l.variantId) }, fulfillmentType: "DROPSHIP" }, select: { sku: true } });
+  if (dropship) throw new PermanentError(`${dropship.sku} is a dropship SKU: it is sold from the supplier's stock, so there is nothing to purchase.`);
   const wh = await prisma.warehouse.findUniqueOrThrow({ where: { id: input.warehouseId } });
   const total = input.lines.reduce((a, l) => a + l.quantity * l.unitCostCents, 0) + (input.importCostCents ?? 0);
   const count = await prisma.purchaseOrder.count();
@@ -81,7 +83,7 @@ export async function receivePurchaseOrder(poId: string, userId: string, receipt
 /** Restock suggestions from the last 14 days' sell-through. Suggestions only — never auto-purchased. */
 export async function restockRecommendations(coverDays = 14) {
   const since = new Date(clock.ms() - 14 * DAY);
-  const variants = await prisma.productVariant.findMany({ where: { active: true }, include: { balances: true, defaultSupplier: true } });
+  const variants = await prisma.productVariant.findMany({ where: { active: true, fulfillmentType: "OWNED" }, include: { balances: true, defaultSupplier: true } });
   const sold = await prisma.inventoryMovement.groupBy({ by: ["variantId"], where: { type: "RESERVED", createdAt: { gte: since } }, _sum: { quantity: true } });
   const soldMap = new Map(sold.map((s) => [s.variantId, s._sum.quantity ?? 0]));
   return variants

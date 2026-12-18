@@ -5,7 +5,7 @@ import { formatCents, marginBps, formatBps } from "@/lib/money";
 import { getSettings } from "@/server/automation/settings";
 import { canAuction, AUCTION_POLICY_SOURCE } from "@/server/products/auction-policy";
 import { Card, PageHeader, StatusBadge, Table, Td, Flash, Input, Select, Textarea, Button, Badge } from "@/components/ui";
-import { createProduct, createVariant, mapTikTokSku, setAuctionEligibility } from "./actions";
+import { createProduct, createVariant, mapTikTokSku, setAuctionEligibility, setDropshipAction, setOwnedAction } from "./actions";
 
 export const dynamic = "force-dynamic";
 
@@ -18,10 +18,16 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
   const q = sp.q?.trim().slice(0, 64);
   const products = await prisma.product.findMany({
     where: q ? { OR: [{ name: { contains: q, mode: "insensitive" } }, { variants: { some: { sku: { contains: q, mode: "insensitive" } } } }] } : {},
-    include: { variants: { include: { balances: true, defaultSupplier: { select: { name: true } } }, orderBy: { sku: "asc" } } },
+    include: { variants: { include: { balances: true, defaultSupplier: { select: { name: true } }, supplierCatalogItem: { select: { supplierSku: true, supplierReportedStock: true, stockUpdatedAt: true } }, dropshipWarehouse: { select: { name: true, city: true, state: true } } }, orderBy: { sku: "asc" } } },
     orderBy: { name: "asc" },
   });
   const suppliers = manage ? await prisma.supplier.findMany({ where: { active: true }, select: { id: true, name: true } }) : [];
+  const canDropship = can(user.role, "suppliers.manage");
+  // Each option = one supplier catalog item at one of that supplier's warehouses (no client JS needed).
+  const dropshipOptions = canDropship
+    ? (await prisma.supplierCatalogItem.findMany({ include: { supplier: { include: { warehouses: { where: { active: true } } } }, variants: { where: { fulfillmentType: "DROPSHIP" }, select: { id: true } } }, orderBy: [{ supplierId: "asc" }, { supplierSku: "asc" }], take: 500 }))
+        .flatMap((ci) => ci.supplier.warehouses.map((w) => ({ value: `${ci.id}:${w.id}`, label: `${ci.supplier.name} · ${ci.supplierSku} ${ci.name} → ${w.city}, ${w.state}${w.isApprovedShipFrom ? "" : " (not approved ship-from yet)"}`, takenBy: ci.variants.map((v) => v.id) })))
+    : [];
 
   return (
     <>
@@ -34,7 +40,7 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
           return (
             <Card key={p.id} title={`${p.name} · ${p.category.replace(/_/g, " ")}`} actions={<div className="flex gap-2"><Badge tone="ok">Fixed-price LIVE</Badge><StatusBadge status={p.auctionEligibility} /></div>}>
               {p.description ? <p className="mb-3 text-sm text-silver-2">{p.description}</p> : null}
-              <Table head={["SKU", "Variant", "Specs", "List", "Min sell", ...(showCosts ? ["Landed cost"] : []), "Est. margin @ list", "Owned avail.", "TikTok SKU", "Supplier"]}>
+              <Table head={["SKU", "Variant", "Specs", "List", "Min sell", ...(showCosts ? ["Landed cost"] : []), "Est. margin @ list", "Fulfillment", "Available", "TikTok SKU", "Supplier"]}>
                 {p.variants.map((v) => {
                   const avail = v.balances.reduce((a, b) => a + b.onHand - b.reserved, 0);
                   const landed = v.wholesaleCostCents + v.importCostCents + v.packagingCostCents;
@@ -48,7 +54,8 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
                       <Td className="num">{formatCents(v.minSellPriceCents)}</Td>
                       {showCosts ? <Td className="num">{formatCents(landed)}</Td> : null}
                       <Td className={`num ${m !== null && m < settings.lowMarginThresholdBps ? "text-warn" : ""}`}>{formatBps(m)}<span className="block text-[10px] text-mute">before shipping & supplier fees</span></Td>
-                      <Td className={avail <= v.lowStockThreshold ? "text-warn" : ""}>{avail}</Td>
+                      <Td>{v.fulfillmentType === "DROPSHIP" ? <><Badge tone="info">Dropship</Badge><div className="mt-1 text-[11px] text-mute">{v.supplierCatalogItem?.supplierSku} · {v.dropshipWarehouse ? `${v.dropshipWarehouse.city}, ${v.dropshipWarehouse.state}` : "no warehouse"}</div></> : <Badge tone="mute">Owned</Badge>}</Td>
+                      <Td className={avail <= v.lowStockThreshold ? "text-warn" : ""}>{avail}{v.fulfillmentType === "DROPSHIP" ? <span className="block text-[10px] text-mute">supplier stock</span> : null}</Td>
                       <Td>
                         {manage ? (
                           <form action={mapTikTokSku} className="flex gap-1">
@@ -79,6 +86,27 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
                   <p className="text-[11px] text-mute">Policy source: {AUCTION_POLICY_SOURCE}. Never change a product category to get around a restriction.</p>
                 </div>
               </details>
+              {canDropship && p.variants.length ? (
+                <details className="mt-3">
+                  <summary className="text-xs text-silver-2 underline">Owned or dropship</summary>
+                  <p className="mt-2 text-xs text-silver-2">Dropship SKUs sell from a supplier&apos;s reported stock and ship from that supplier&apos;s warehouse. Only do this with a written agreement from the supplier; the supplier must ship within TikTok&apos;s handling time in plain, unbranded packaging.</p>
+                  <div className="mt-2 space-y-2">
+                    {p.variants.map((v) => (
+                      <div key={v.id} className="flex flex-wrap items-end gap-2 text-sm">
+                        <span className="w-40 font-mono text-xs">{v.sku}</span>
+                        <form action={setDropshipAction} className="flex flex-wrap items-end gap-2">
+                          <input type="hidden" name="variantId" value={v.id} />
+                          <Select name="link" label="Sell from supplier item" defaultValue="" options={[{ value: "", label: dropshipOptions.length ? "— choose supplier item & warehouse —" : "— add catalog items on a supplier page first —" }, ...dropshipOptions.filter((o) => o.takenBy.every((id) => id === v.id)).map((o) => ({ value: o.value, label: o.label }))]} />
+                          <Button variant="ghost">{v.fulfillmentType === "DROPSHIP" ? "Relink" : "Make dropship"}</Button>
+                        </form>
+                        {v.fulfillmentType === "DROPSHIP" ? (
+                          <form action={setOwnedAction}><input type="hidden" name="variantId" value={v.id} /><Button variant="ghost">Switch to owned</Button></form>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                </details>
+              ) : null}
               {manage ? (
                 <details className="mt-3">
                   <summary className="text-xs text-silver-2 underline">Add variant / SKU</summary>

@@ -14,6 +14,7 @@ import { pushInventory, syncProducts, syncWarehouses } from "../tiktok/sync";
 import { sendDailyReport } from "../notifications/daily-report";
 import { sendAlertEmail } from "../notifications/email";
 import { runRetention } from "../maintenance/retention";
+import { staleDropshipStockAlerts } from "../inventory/dropship";
 
 export type JobContext = { jobId: string; attempt: number; now: Date };
 export type JobHandler = (payload: Record<string, unknown>, ctx: JobContext) => Promise<unknown>;
@@ -53,4 +54,5 @@ export const handlers: Record<string, JobHandler> = {
   "notifications.daily": () => sendDailyReport(),
   "notifications.email": (p) => sendAlertEmail(String(p.title ?? "Alert"), String(p.body ?? "")),
   "maintenance.retention": () => runRetention(),
+  "dropship.stale": () => staleDropshipStockAlerts(),
 };

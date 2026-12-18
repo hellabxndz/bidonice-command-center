@@ -10,6 +10,8 @@ import { checkLowStock } from "@/server/orders/ingest";
 export const adjustAction = formAction("inventory.manage", z.object({
   variantId: zId, warehouseId: zId, delta: zInt.pipe(z.number().min(-10000).max(10000)), field: z.enum(["onHand", "damaged"]), note: z.string().min(3).max(300),
 }), async (i, user) => {
+  const v = await prisma.productVariant.findUniqueOrThrow({ where: { id: i.variantId }, select: { fulfillmentType: true } });
+  if (v.fulfillmentType === "DROPSHIP") throw new Error("This is a dropship SKU. Update the supplier's stock count on the supplier page instead.");
   await prisma.$transaction((tx) => adjustStock(tx, { ...i, actorUserId: user.id }));
   await audit({ actorUserId: user.id, action: "inventory.adjusted", entityType: "ProductVariant", entityId: i.variantId, metadata: i });
   await checkLowStock(i.variantId);

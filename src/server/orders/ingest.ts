@@ -188,7 +188,7 @@ async function upsertOrder(tx: Tx, shop: TikTokShop, o: TtsOrder, existing: Exis
           }
         }
         if (!ok) {
-          failed = line.sku ?? line.id;
+          failed = `${line.sku ?? line.id}${line.variant?.fulfillmentType === "DROPSHIP" ? " (dropship: not enough supplier stock)" : ""}`;
           break;
         }
       }
@@ -196,7 +196,7 @@ async function upsertOrder(tx: Tx, shop: TikTokShop, o: TtsOrder, existing: Exis
         // All-or-nothing per order: undo this pass's reservations so stock isn't stranded.
         for (const id of reservedNow) await releaseReservation(tx, id, "Rollback: order could not be fully reserved");
         internal = "NEEDS_ATTENTION";
-        attention = `Insufficient owned inventory for ${failed}${requiredWarehouse ? ` at ${requiredWarehouse.name}` : ""} (oversell prevented).`;
+        attention = `Insufficient inventory for ${failed}${requiredWarehouse ? ` at ${requiredWarehouse.name}` : ""} (oversell prevented).`;
         events.push(() => notify({ type: "inventory.oversell_prevented", severity: "CRITICAL", title: "Order could not be reserved", body: `TikTok order ${o.id}: ${attention}`, entityType: "Order", entityId: order.id, dedupeKey: `oversell:${o.id}` }));
       } else {
         const stillInFulfillment = existing && ["IN_FULFILLMENT", "SHIPPED", "DELIVERED", "COMPLETED"].includes(existing.internalStatus);
@@ -237,7 +237,7 @@ export async function checkLowStock(variantId: string) {
       type: "inventory.low",
       severity: available <= 0 ? "CRITICAL" : "WARNING",
       title: available <= 0 ? `Sold out: ${v.sku}` : `Low inventory: ${v.sku}`,
-      body: `${v.title} has ${available} owned unit(s) available (threshold ${v.lowStockThreshold}).`,
+      body: `${v.title} has ${available} ${v.fulfillmentType === "DROPSHIP" ? "supplier (dropship)" : "owned"} unit(s) available (threshold ${v.lowStockThreshold}).`,
       entityType: "ProductVariant",
       entityId: v.id,
       dedupeKey: `low-stock:${v.id}:${clock.now().toISOString().slice(0, 10)}:${available <= 0 ? "out" : "low"}`,
