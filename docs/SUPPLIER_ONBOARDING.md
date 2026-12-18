@@ -70,7 +70,31 @@ Use this when you sell items the supplier stocks and ships, instead of stock you
    `{ "eventId": "unique", "action": "STOCK_UPDATE", "stock": [{ "supplierSku": "EV-123", "quantity": 12 }] }`
    (unknown SKUs are returned as `unknownSkus`). You are alerted if a count drops below orders already
    committed, and when a dropship item's count is more than 24 hours old.
-5. Supplier stock never counts as owned inventory: it is excluded from inventory value, purchase orders
+5. **Automatic inventory sync (recommended).** On the supplier page, **Automatic inventory sync**
+   pulls the supplier's stock every 5–1440 minutes (default 15) from whichever they already have:
+   - **CSV feed URL** (also a Google Sheet: *File → Share → Publish to web → CSV*): name the SKU and
+     quantity columns. Rows for the same SKU (e.g. several locations) are added together.
+   - **JSON feed URL**: name the SKU and quantity fields (dotted paths allowed) and, if needed, the
+     path to the list of items. Optional auth header (stored encrypted).
+   - **Shopify store**: the supplier creates an app in Shopify's Dev Dashboard with **read_products**
+     and **read_inventory**, and gives you its client ID and secret (or a legacy `shpat_` token).
+     BidOnIce reads each variant's SKU and total sellable quantity (API version 2026-10).
+
+   A full feed is authoritative: dropship items it no longer lists are set to 0. If a sync fails, the
+   last counts stay in use and you are alerted after 3 failures in a row.
+   **Safety buffer** (per supplier) holds back N units of every item, covering stock the supplier sells
+   elsewhere between syncs. **Max stock age** (Settings, default 24h) stops a SKU selling when its
+   count is older than that, with a warning at half the age; it resumes on the next good count.
+   Units already sold to paid orders are never taken away. The supplier's portal shows how many units
+   are **held for BidOnIce orders**, so they set them aside until shipped.
+
+   Message to send a supplier:
+   > To sell your items without overselling, we sync your stock automatically. Could you share one of:
+   > (1) a CSV or JSON inventory feed URL with your SKU and available quantity, updated at least hourly;
+   > (2) a Google Sheet with SKU and quantity, published as CSV; or (3) if you use Shopify, a Dev
+   > Dashboard app with read_products and read_inventory access, and its client ID and secret?
+   > We only read stock levels.
+6. Supplier stock never counts as owned inventory: it is excluded from inventory value, purchase orders
    and restock suggestions. Switching a SKU back to **owned** drops the supplier's quantity.
 
 Auction note: TikTok does not allow moissanite or other diamond simulants (which includes CZ) in LIVE

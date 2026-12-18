@@ -117,6 +117,8 @@ model AutomationSettings {
   auctionAccountEligibilityConfirmedAt DateTime?
   auctionAccountEligibilityConfirmedById String?
   // Financial estimate parameters (basis points). Replaced by settlement data when available.
+  // Dropship: a SKU stops selling when its supplier stock count is older than this (0 = never).
+  dropshipMaxStockAgeHours    Int            @default(24)
   estReferralFeeBps           Int            @default(600)
   estTransactionFeeBps        Int            @default(0)
   lowMarginThresholdBps       Int            @default(2500)
@@ -313,6 +315,16 @@ model Supplier {
   approvedForCustomerData Boolean                 @default(false)
   apiConfigEnc          String?
   webhookSecretEnc      String?
+  // Automatic inventory sync (dropship). Config is encrypted JSON: feed URL / Shopify credentials.
+  stockFeedType         String?   // CSV_URL | JSON_URL | SHOPIFY
+  stockFeedConfigEnc    String?
+  stockFeedIntervalMinutes Int    @default(15)
+  // Units held back per item: covers stock the supplier sells elsewhere between syncs.
+  stockBufferUnits      Int       @default(0)
+  lastStockSyncAt       DateTime?
+  lastStockSyncOk       Boolean?
+  lastStockSyncMessage  String?
+  stockSyncFailures     Int       @default(0)
   fulfillmentFeeCents   Int                       @default(0)
   shippingFeeCents      Int                       @default(0)
   packagingFeeCents     Int                       @default(0)

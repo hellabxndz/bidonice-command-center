@@ -10,6 +10,7 @@ import { runJobs } from "@/server/jobs/runner";
 import { scheduleTick } from "@/server/jobs/schedule";
 import { ensureSandboxShop, generateSandboxOrders } from "@/server/demo/generator";
 import { deleteCustomerData } from "@/server/maintenance/retention";
+import { staleDropshipStockAlerts } from "@/server/inventory/dropship";
 
 export const setModeAction = formAction("automation.manage", z.object({ mode: z.enum(["DEMO", "APPROVAL", "AUTOPILOT"]), confirm: z.string().optional() }), async (i, user) => {
   if (i.mode !== "DEMO" && i.confirm !== "LIVE") throw new Error('Type LIVE to confirm leaving DEMO mode. Real TikTok writes and paid labels become possible (with approvals).');
@@ -21,16 +22,20 @@ export const saveLimitsAction = formAction("automation.manage", z.object({
   maxLabelCostPerPackage: zCents, maxDailyLabelSpend: zCents, maxPackagesPerHour: zInt.pipe(z.number().min(0).max(10000)), restockBudget: zCents,
   consolidationEnabled: zBool, finalizeAfterLiveMinutes: zInt.pipe(z.number().min(0).max(1440)), shipDeadlineSafetyHours: zInt.pipe(z.number().min(1).max(96)), supplierAckTimeoutMinutes: zInt.pipe(z.number().min(15).max(2880)),
   estReferralFeeBps: zInt.pipe(z.number().min(0).max(5000)), estTransactionFeeBps: zInt.pipe(z.number().min(0).max(5000)), lowMarginThresholdBps: zInt.pipe(z.number().min(0).max(10000)),
+  dropshipMaxStockAgeHours: zInt.pipe(z.number().min(0).max(720)),
   piiRetentionDays: zInt.pipe(z.number().min(7).max(3650)), labelRetentionDays: zInt.pipe(z.number().min(7).max(3650)), webhookRetentionDays: zInt.pipe(z.number().min(1).max(3650)),
 }), async (i, user) => {
   const data = {
     maxLabelCostPerPackageCents: i.maxLabelCostPerPackage, maxDailyLabelSpendCents: i.maxDailyLabelSpend, maxPackagesPerHour: i.maxPackagesPerHour, restockBudgetCents: i.restockBudget,
     consolidationEnabled: i.consolidationEnabled, finalizeAfterLiveMinutes: i.finalizeAfterLiveMinutes, shipDeadlineSafetyHours: i.shipDeadlineSafetyHours, supplierAckTimeoutMinutes: i.supplierAckTimeoutMinutes,
     estReferralFeeBps: i.estReferralFeeBps, estTransactionFeeBps: i.estTransactionFeeBps, lowMarginThresholdBps: i.lowMarginThresholdBps,
+    dropshipMaxStockAgeHours: i.dropshipMaxStockAgeHours,
     piiRetentionDays: i.piiRetentionDays, labelRetentionDays: i.labelRetentionDays, webhookRetentionDays: i.webhookRetentionDays,
   };
+  const before = await prisma.automationSettings.findUniqueOrThrow({ where: { id: "singleton" } });
   await prisma.automationSettings.update({ where: { id: "singleton" }, data });
   await audit({ actorUserId: user.id, action: "settings.updated", metadata: data });
+  if (before.dropshipMaxStockAgeHours !== i.dropshipMaxStockAgeHours) await staleDropshipStockAlerts();
   return "Settings saved.";
 }, { path: "/settings" });
 

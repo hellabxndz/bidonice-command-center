@@ -26,7 +26,7 @@ npm run jobs:run -- --loop      # background worker (Vercel Cron does this in pr
 
 | Command | What it does |
 |---|---|
-| `npm test` | 93 tests against a disposable Postgres (`TEST_DATABASE_URL`, wiped each run) |
+| `npm test` | 105 tests against a disposable Postgres (`TEST_DATABASE_URL`, wiped each run) |
 | `npm run simulate` | SIMULATED 12-hour LIVE with 240 sales against the sandbox; writes `docs/SIMULATION_REPORT.md` |
 | `npm run typecheck` / `npm run build` | Type check / production build |
 | `npm run db:backup` / `npm run db:restore-verify` | Logical backup / restore into a disposable DB and verify |

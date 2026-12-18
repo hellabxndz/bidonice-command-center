@@ -4,9 +4,10 @@ import { requirePage } from "@/lib/auth/server";
 import { can } from "@/lib/auth/rbac";
 import { formatCents } from "@/lib/money";
 import { Card, PageHeader, StatusBadge, Table, Td, Flash, Input, Select, Textarea, Button, Badge, fmtDate } from "@/components/ui";
-import { addCatalogItem, addInspection, addPortalUser, addWarehouse, approveWarehouse, updateIntegration, updateStockAction, updateSupplier } from "../actions";
-import { clock } from "@/lib/clock";
-import { DROPSHIP_STALE_AFTER_MS } from "@/server/inventory/dropship";
+import { addCatalogItem, addInspection, addPortalUser, addWarehouse, approveWarehouse, saveStockFeedAction, syncStockNowAction, updateIntegration, updateStockAction, updateSupplier } from "../actions";
+import { loadFeedConfig, SHOPIFY_API_VERSION } from "@/server/suppliers/stock-feed";
+import { stockFreshness } from "@/server/inventory/dropship";
+import { getSettings } from "@/server/automation/settings";
 
 export const dynamic = "force-dynamic";
 const c = (v: number) => (v / 100).toFixed(2);
@@ -20,6 +21,7 @@ export default async function SupplierDetail({ params, searchParams }: { params:
   const manage = can(user.role, "suppliers.manage");
   const costs = can(user.role, "costs.view");
   const canStock = can(user.role, "inventory.manage");
+  const maxAge = (await getSettings()).dropshipMaxStockAgeHours;
   const ttWarehouses = await prisma.tikTokWarehouse.findMany();
   const stats = await prisma.fulfillmentAssignment.groupBy({ by: ["status"], where: { supplierId: s.id }, _count: true });
   const owned = await prisma.inventoryBalance.aggregate({ where: { warehouse: { supplierId: s.id } }, _sum: { onHand: true, reserved: true } });
@@ -77,6 +79,45 @@ export default async function SupplierDetail({ params, searchParams }: { params:
         </Card>
       </div>
 
+      {manage ? (() => {
+        const fc = loadFeedConfig(s);
+        const feed = fc && fc.type !== "SHOPIFY" ? fc : null;
+        const shop = fc && fc.type === "SHOPIFY" ? fc : null;
+        return (
+          <Card title="Automatic inventory sync (dropship)" className="mt-4" actions={s.stockFeedType ? <form action={syncStockNowAction}><input type="hidden" name="supplierId" value={s.id} /><button className="text-xs underline">Sync now</button></form> : null}>
+            <p className="mb-2 text-xs text-silver-2">BidOnIce pulls this supplier&apos;s stock on a schedule and matches it to your catalog by the supplier&apos;s SKU, so dropship SKUs never sell more than they have. A full feed is authoritative: dropship items missing from it go to 0.</p>
+            {s.stockFeedType ? (
+              <p className={`mb-3 text-sm ${s.lastStockSyncOk === false ? "text-bad" : "text-silver"}`}>
+                <Badge tone={s.lastStockSyncOk === false ? "bad" : s.lastStockSyncOk ? "ok" : "mute"}>{s.stockFeedType.replace("_", " ")}</Badge>{" "}
+                {s.lastStockSyncAt ? `Last sync ${fmtDate(s.lastStockSyncAt)}: ${s.lastStockSyncMessage ?? ""}` : "Not synced yet."}
+                {s.stockSyncFailures > 1 ? ` (${s.stockSyncFailures} failures in a row)` : ""}
+              </p>
+            ) : <p className="mb-3 text-sm text-mute">Not configured — stock is only updated by hand, in the supplier portal, or by the supplier&apos;s webhook.</p>}
+            <form action={saveStockFeedAction} className="grid gap-2 sm:grid-cols-4">
+              <input type="hidden" name="supplierId" value={s.id} />
+              <Select name="type" label="Source" defaultValue={s.stockFeedType ?? "NONE"} options={[{ value: "NONE", label: "Off" }, { value: "CSV_URL", label: "CSV feed URL / Google Sheet" }, { value: "JSON_URL", label: "JSON feed URL" }, { value: "SHOPIFY", label: "Supplier's Shopify store" }]} />
+              <Input name="intervalMinutes" label="Sync every (minutes)" defaultValue={String(s.stockFeedIntervalMinutes)} />
+              <Input name="bufferUnits" label="Safety buffer (units per item)" defaultValue={String(s.stockBufferUnits)} />
+              <div />
+              <p className="text-[11px] uppercase tracking-widest text-mute sm:col-span-4">CSV / JSON feed</p>
+              <div className="sm:col-span-2"><Input name="url" label="Feed URL (HTTPS)" defaultValue={feed?.url ?? ""} placeholder="https://… (Google Sheets: File → Share → Publish to web → CSV)" /></div>
+              <Input name="skuField" label="SKU column / field" defaultValue={feed?.skuField ?? "sku"} />
+              <Input name="qtyField" label="Quantity column / field" defaultValue={feed?.qtyField ?? "quantity"} />
+              <Input name="itemsPath" label="JSON items path (optional)" defaultValue={feed?.itemsPath ?? ""} placeholder="data.items" />
+              <Input name="authHeader" label="Auth header (optional)" defaultValue={feed?.authHeader ?? ""} placeholder="Authorization" />
+              <div className="sm:col-span-2"><Input name="authValue" label="Auth value (stored encrypted)" type="password" placeholder={feed?.authValue ? "•••• saved — leave blank to keep" : ""} /></div>
+              <p className="text-[11px] uppercase tracking-widest text-mute sm:col-span-4">Shopify (supplier creates a Dev Dashboard app with read_products + read_inventory)</p>
+              <Input name="shopDomain" label="Store domain" defaultValue={shop?.shopDomain ?? ""} placeholder="supplier.myshopify.com" />
+              <Input name="clientId" label="App client ID" defaultValue={shop?.clientId ?? ""} />
+              <Input name="clientSecret" label="App client secret" type="password" placeholder={shop?.clientSecret ? "•••• saved — leave blank to keep" : ""} />
+              <Input name="apiVersion" label="API version" defaultValue={shop?.apiVersion ?? ""} placeholder={SHOPIFY_API_VERSION} />
+              <div className="sm:col-span-2"><Input name="accessToken" label="Or legacy access token (shpat_…)" type="password" placeholder={shop?.accessToken ? "•••• saved — leave blank to keep" : ""} /></div>
+              <div className="self-end sm:col-span-2"><Button>Save &amp; sync</Button></div>
+            </form>
+          </Card>
+        );
+      })() : null}
+
       <Card title="Warehouses (ship-from)" className="mt-4">
         <Table head={["Warehouse", "Address", "TikTok warehouse", "Ship-from", ...(manage ? ["Approve"] : [])]}>
           {s.warehouses.map((w) => (
@@ -116,7 +157,8 @@ export default async function SupplierDetail({ params, searchParams }: { params:
           <p className="mb-2 text-xs text-silver-2">Items linked to a <b>dropship</b> SKU are sold from this stock count. Keep it current (here, the supplier portal or the supplier&apos;s webhook); unknown stock sells nothing.</p>
           <Table head={["Supplier SKU", "Name", ...(costs ? ["Wholesale"] : []), "Dropship SKU", "Supplier stock", "Updated", ...(canStock ? ["Set stock"] : [])]}>
             {s.catalog.map((ci) => {
-              const stale = ci.variants.length > 0 && (!ci.stockUpdatedAt || clock.ms() - ci.stockUpdatedAt.getTime() > DROPSHIP_STALE_AFTER_MS);
+              const fresh = ci.variants.length > 0 ? stockFreshness(ci.stockUpdatedAt, maxAge) : "fresh";
+              const stale = fresh !== "fresh";
               return (
                 <tr key={ci.id}>
                   <Td className="font-mono text-xs">{ci.supplierSku}</Td>
@@ -124,7 +166,7 @@ export default async function SupplierDetail({ params, searchParams }: { params:
                   {costs ? <Td className="num">{formatCents(ci.wholesaleCostCents)}</Td> : null}
                   <Td>{ci.variants.length ? <Badge tone="info">{ci.variants.map((v) => v.sku).join(", ")}</Badge> : <span className="text-mute">—</span>}</Td>
                   <Td>{ci.supplierReportedStock ?? <span className="text-mute">unknown</span>}</Td>
-                  <Td className={`text-xs ${stale ? "text-warn" : "text-mute"}`}>{ci.stockUpdatedAt ? fmtDate(ci.stockUpdatedAt) : "never"}{stale ? " · stale" : ""}</Td>
+                  <Td className={`text-xs ${stale ? "text-warn" : "text-mute"}`}>{ci.stockUpdatedAt ? fmtDate(ci.stockUpdatedAt) : "never"}{fresh === "paused" ? " · paused (too old)" : stale ? " · aging" : ""}</Td>
                   {canStock ? (
                     <Td>
                       <form action={updateStockAction} className="flex gap-1">

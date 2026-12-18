@@ -6,7 +6,7 @@ import { audit } from "@/lib/audit";
 import { ForbiddenError, PermanentError } from "@/lib/errors";
 import { signSupplierBody } from "./adapter";
 import { applySupplierAction, reportFulfillmentIssue } from "./dispatch";
-import { updateSupplierStock } from "../inventory/dropship";
+import { applyStockCounts } from "../inventory/dropship";
 
 const Event = z.object({
   eventId: z.string().min(1).max(128),
@@ -52,14 +52,10 @@ export async function ingestSupplierWebhook(slug: string, rawBody: string, ts: s
     let unknownSkus: string[] = [];
     if (ev.action === "STOCK_UPDATE") {
       // Scoped to this supplier's own catalog; unknown SKUs are reported back, not created.
-      for (const row of ev.stock!) {
-        try {
-          await updateSupplierStock({ supplierId: supplier.id, supplierSku: row.supplierSku, quantity: row.quantity, via: "WEBHOOK" });
-        } catch (e) {
-          if (e instanceof ForbiddenError) unknownSkus.push(row.supplierSku);
-          else throw e;
-        }
-      }
+      // A webhook may carry a partial list, so items it doesn't mention keep their counts.
+      const counts = new Map<string, number>();
+      for (const row of ev.stock!) counts.set(row.supplierSku.trim(), (counts.get(row.supplierSku.trim()) ?? 0) + row.quantity);
+      unknownSkus = (await applyStockCounts(supplier.id, counts, { via: "WEBHOOK" })).unknown;
     } else if (ev.action === "ISSUE") {
       if (!ev.issue) throw new PermanentError("issue details required");
       await reportFulfillmentIssue(ev.assignmentId!, actor, ev.issue);

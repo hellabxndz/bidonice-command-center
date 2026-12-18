@@ -6,7 +6,8 @@ import { audit } from "@/lib/audit";
 import { encrypt, encryptJson, randomToken } from "@/lib/crypto";
 import { formAction, zBool, zCents, zId, zInt } from "@/lib/actions";
 import { hashPassword } from "@/lib/auth/password";
-import { updateSupplierStock } from "@/server/inventory/dropship";
+import { remirrorSupplier, updateSupplierStock } from "@/server/inventory/dropship";
+import { loadFeedConfig, saveFeedConfig, syncSupplierStockFeed, type FeedConfig } from "@/server/suppliers/stock-feed";
 
 export const createSupplier = formAction("suppliers.manage", z.object({ name: z.string().min(2).max(120), contactName: z.string().max(120).optional(), email: z.string().email().optional().or(z.literal("")), phone: z.string().max(40).optional(), website: z.string().max(200).optional() }), async (i, user) => {
   const slug = i.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 40) + "-" + randomToken(3).toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -94,4 +95,38 @@ export const addPortalUser = formAction("employees.manage", z.object({ supplierI
   const u = await prisma.user.create({ data: { name: i.name, email: i.email.toLowerCase(), role: "FULFILLMENT_PARTNER", supplierId: i.supplierId, passwordHash: await hashPassword(i.password) } });
   await audit({ actorUserId: user.id, action: "user.created", entityType: "User", entityId: u.id, metadata: { role: "FULFILLMENT_PARTNER", supplierId: i.supplierId } });
   return `Portal account created for ${u.email}. They can only see this supplier's assignments.`;
+}, { path: (i) => `/suppliers/${i.supplierId}` });
+
+// ── Automatic inventory sync (dropship) ──
+export const saveStockFeedAction = formAction("suppliers.manage", z.object({
+  supplierId: zId,
+  type: z.enum(["NONE", "CSV_URL", "JSON_URL", "SHOPIFY"]),
+  url: z.string().max(2000).optional(), skuField: z.string().max(100).optional(), qtyField: z.string().max(100).optional(), itemsPath: z.string().max(100).optional(),
+  authHeader: z.string().max(60).optional(), authValue: z.string().max(2000).optional(),
+  shopDomain: z.string().max(200).optional(), clientId: z.string().max(200).optional(), clientSecret: z.string().max(500).optional(), accessToken: z.string().max(500).optional(), apiVersion: z.string().max(10).optional(),
+  intervalMinutes: zInt, bufferUnits: zInt,
+}), async (i, user) => {
+  const current = await prisma.supplier.findUniqueOrThrow({ where: { id: i.supplierId } });
+  const prev = loadFeedConfig(current);
+  let config: FeedConfig | null = null;
+  // Secrets left blank keep their saved values (they are never sent back to the browser).
+  if (i.type === "CSV_URL" || i.type === "JSON_URL") {
+    const p = prev && prev.type !== "SHOPIFY" ? prev : null;
+    config = { type: i.type, url: i.url?.trim() || p?.url || "", skuField: i.skuField || "sku", qtyField: i.qtyField || "quantity", itemsPath: i.itemsPath, authHeader: i.authHeader || undefined, authValue: i.authValue || (i.authHeader && p?.authHeader === i.authHeader ? p.authValue : undefined) };
+  } else if (i.type === "SHOPIFY") {
+    const p = prev && prev.type === "SHOPIFY" ? prev : null;
+    config = { type: "SHOPIFY", shopDomain: i.shopDomain || p?.shopDomain || "", clientId: i.clientId || p?.clientId, clientSecret: i.clientSecret || p?.clientSecret, accessToken: i.accessToken || p?.accessToken, apiVersion: i.apiVersion || undefined };
+  }
+  await saveFeedConfig(user.id, i.supplierId, config, { intervalMinutes: i.intervalMinutes, bufferUnits: i.bufferUnits });
+  if (current.stockBufferUnits !== i.bufferUnits) await remirrorSupplier(i.supplierId);
+  if (!config) return "Automatic inventory sync turned off.";
+  const r = await syncSupplierStockFeed(i.supplierId);
+  if (!r.ok) throw new Error(`Settings saved, but the first sync failed: ${r.message}`);
+  return `Saved and synced. ${r.message}`;
+}, { path: (i) => `/suppliers/${i.supplierId}` });
+
+export const syncStockNowAction = formAction("suppliers.manage", z.object({ supplierId: zId }), async (i) => {
+  const r = await syncSupplierStockFeed(i.supplierId);
+  if (!r.ok) throw new Error(`Sync failed: ${r.message}`);
+  return r.message;
 }, { path: (i) => `/suppliers/${i.supplierId}` });

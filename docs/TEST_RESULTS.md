@@ -7,7 +7,7 @@ Run date: 2026-12-18 · Environment: local PostgreSQL 16, Node 22 · Command: `n
 > TikTok API, label, carrier or supplier was contacted. Real-integration verification is in
 > `INTEGRATION_VERIFICATION_CHECKLIST.md`.
 
-**Result: 93 tests, 93 passed, 0 failed, across 8 files.**
+**Result: 105 tests, 105 passed, 0 failed, across 9 files.**
 
 ## Other checks
 
@@ -19,6 +19,7 @@ Run date: 2026-12-18 · Environment: local PostgreSQL 16, Node 22 · Command: `n
 | Playwright smoke test (production server) | all 10 sections + portal render with no errors; sandbox orders → consolidation; LIVE start; job run |
 | Playwright end-to-end (production server, DEMO) | simulated label → supplier portal label download (watermarked PDF, `no-store`) → acknowledge → packed → hand-off (AWAITING COLLECTION, not shipped) → simulated carrier scans → IN TRANSIT → DELIVERED; 4-order consolidated package delivered all 4 orders |
 | Playwright dropship flow (production build) | supplier catalog item → new SKU → Make dropship (cost taken from supplier) → supplier stock shown separately on Inventory → supplier updates count in portal Stock page (no prices shown) → count reflected on supplier page |
+| Inventory sync UI with a real HTTPS feed | wrong column names → clear error listing the feed's columns; correct columns → synced, dropship item missing from feed set to 0; Sync now; plain-HTTP URL refused; supplier portal shows sync status |
 | Mobile viewport (iPhone 13) | no horizontal overflow on Overview / Shipping |
 | Role isolation smoke test (real HTTP) | partner confined to /portal, foreign label/export → 404; host blocked from finance/orders/settings; anonymous API → 401 |
 | Client bundle scan | no secrets or server modules in `.next/static`; one client component |
@@ -85,6 +86,21 @@ Run date: 2026-12-18 · Environment: local PostgreSQL 16, Node 22 · Command: `n
 - ✅ authentication — logs in, validates the session, and locks out after repeated failures
 - ✅ authentication — deactivated users lose access immediately
 - ✅ authentication — does not reveal whether an email exists
+
+### `tests/stock-sync.test.ts` (12)
+
+- ✅ feed parsing — parses CSV with quotes, BOM, semicolons and summed duplicate rows
+- ✅ feed parsing — parses JSON feeds with nested paths
+- ✅ feed parsing — only allows public HTTPS feed URLs
+- ✅ automatic supplier inventory sync — pulls a CSV feed, matches by supplier SKU, zeroes dropship items missing from the feed, and reports unknown SKUs
+- ✅ automatic supplier inventory sync — applies the safety buffer and never sells into it
+- ✅ automatic supplier inventory sync — keeps the last good counts when a sync fails, records why, and alerts after repeated failures
+- ✅ automatic supplier inventory sync — stops selling when counts are older than the max age, and resumes on the next good sync
+- ✅ automatic supplier inventory sync — does not pause units already committed to paid orders
+- ✅ automatic supplier inventory sync — reads a Shopify store with the client-credentials grant and paginates variants
+- ✅ automatic supplier inventory sync — explains Shopify permission problems instead of failing silently
+- ✅ automatic supplier inventory sync — queues each supplier when its interval has elapsed
+- ✅ automatic supplier inventory sync — rejects unsafe or incomplete configurations
 
 ### `tests/ui-services.test.ts` (7)
 
