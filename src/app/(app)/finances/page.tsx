@@ -6,6 +6,21 @@ import { formatCents, marginBps, formatBps } from "@/lib/money";
 import { financialReport, periodRange, type Breakdown, type DataScope } from "@/server/finance/reports";
 import { Card, PageHeader, Stat, Table, Td, Flash, Input, Select, Button, Badge } from "@/components/ui";
 import { addExpenseAction } from "./actions";
+import { getSettings } from "@/server/automation/settings";
+import { cashPosition } from "@/server/finance/cash";
+import { skuPricing } from "@/server/finance/profitability";
+import { minProfitablePrice } from "@/server/finance/pricing";
+
+const toCents = (v: string | undefined, fallback: number) => {
+  if (v === undefined || v.trim() === "") return fallback;
+  const m = /^\$?\s*(\d{1,7})(?:\.(\d{1,2}))?$/.exec(v.trim());
+  return m ? Number(m[1]) * 100 + Number((m[2] ?? "").padEnd(2, "0")) : NaN;
+};
+const toBps = (v: string | undefined, fallback: number) => {
+  if (v === undefined || v.trim() === "") return fallback;
+  const n = Number(v);
+  return Number.isFinite(n) && n >= 0 && n < 100 ? Math.round(n * 100) : NaN;
+};
 
 export const dynamic = "force-dynamic";
 type Period = "day" | "week" | "month" | "year";
@@ -28,7 +43,7 @@ function BreakdownTable({ rows, label }: { rows: Breakdown[]; label: string }) {
   );
 }
 
-export default async function FinancesPage({ searchParams }: { searchParams: Promise<{ ok?: string; error?: string; period?: string; date?: string; scope?: string }> }) {
+export default async function FinancesPage({ searchParams }: { searchParams: Promise<{ ok?: string; error?: string; period?: string; date?: string; scope?: string; c_cost?: string; c_ship?: string; c_fulfil?: string; c_pack?: string; c_label?: string; c_other?: string; c_fee?: string; c_profit?: string; c_margin?: string }> }) {
   await requirePage("finance.view");
   const sp = await searchParams;
   const period: Period = (["day", "week", "month", "year"] as const).find((p) => p === sp.period) ?? "month";
@@ -36,6 +51,33 @@ export default async function FinancesPage({ searchParams }: { searchParams: Pro
   const anchor = sp.date && /^\d{4}-\d{2}-\d{2}$/.test(sp.date) ? new Date(`${sp.date}T00:00:00Z`) : clock.now();
   const { from, to } = periodRange(period, anchor);
   const r = await financialReport(from, to, scope);
+  const settings = await getSettings();
+  const cash = await cashPosition(scope);
+  const pricing = await skuPricing();
+  const belowMin = [...pricing.entries()].filter(([, p]) => !p.startingBidOk || !p.listOk);
+  const belowVariants = belowMin.length ? await prisma.productVariant.findMany({ where: { id: { in: belowMin.map(([id]) => id) } }, select: { id: true, sku: true, title: true, minSellPriceCents: true, listPriceCents: true } }) : [];
+  // Calculator: defaults from Settings; every field can be overridden for a what-if.
+  const calcIn = {
+    productCostCents: toCents(sp.c_cost, 71),
+    supplierShippingCents: toCents(sp.c_ship, 0),
+    fulfillmentCents: toCents(sp.c_fulfil, 350),
+    packagingCents: toCents(sp.c_pack, 0),
+    labelCents: toCents(sp.c_label, 0),
+    otherCents: toCents(sp.c_other, 0),
+    feeBps: toBps(sp.c_fee, settings.estReferralFeeBps + settings.estTransactionFeeBps),
+    fixedFeeCents: settings.estFixedFeePerOrderCents,
+    minProfitCents: toCents(sp.c_profit, settings.minProfitPerOrderCents),
+    minMarginBps: toBps(sp.c_margin, settings.lowMarginThresholdBps),
+  };
+  let calc: ReturnType<typeof minProfitablePrice> | null = null;
+  let calcError: string | null = null;
+  try {
+    if (Object.values(calcIn).some((v) => Number.isNaN(v))) throw new Error("Enter amounts like 3.50 and percentages like 6");
+    calc = minProfitablePrice(calcIn);
+  } catch (e) {
+    calcError = e instanceof Error ? e.message : "Invalid input";
+  }
+  const d2 = (c: number) => (c / 100).toFixed(2);
   const t = r.totals;
   const sessions = await prisma.liveSession.findMany({ orderBy: { createdAt: "desc" }, take: 20, select: { id: true, title: true } });
   const q = (o: Record<string, string>) => `/finances?${new URLSearchParams({ period, scope, date: anchor.toISOString().slice(0, 10), ...o })}`;
@@ -64,6 +106,52 @@ export default async function FinancesPage({ searchParams }: { searchParams: Pro
         <Stat label="Sales tax collected (excluded)" value={formatCents(t.taxExcluded)} tone="mute" />
       </div>
       {r.atRisk.orders ? <p className="mt-3 text-xs text-warn">{r.atRisk.orders} order(s) worth {formatCents(r.atRisk.revenueCents)} are on hold or need attention and are excluded from the totals until resolved.</p> : null}
+
+      <h2 className="mt-8 mb-3 text-xs uppercase tracking-[0.2em] text-mute">Cash position (now)</h2>
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+        <Stat label="TikTok payouts pending" value={formatCents(cash.pendingPayoutCents)} hint={`${cash.unsettledOrders} shipped, not settled`} />
+        <Stat label="Paid out (30 days)" value={formatCents(cash.paidOut30dCents)} hint="Available TikTok balance is not provided by the API" />
+        <Stat label="Owed to suppliers" value={formatCents(cash.supplierOutstandingCents)} hint={`+ ${formatCents(cash.supplierUpcomingCents)} for orders not yet shipped`} tone={cash.supplierOutstandingCents ? "warn" : undefined} />
+        <Stat label="Working capital gap" value={formatCents(Math.max(0, cash.workingCapitalGapCents))} hint={cash.workingCapitalGapCents > 0 ? "Cash needed beyond pending payouts" : "Pending payouts cover supplier costs"} tone={cash.workingCapitalGapCents > 0 ? "bad" : "ok"} />
+      </div>
+      {cash.suppliers.length ? (
+        <Card className="mt-3" title="Supplier balances">
+          <Table head={["Supplier", "Accrued", "Paid", "Owed now", "For unshipped orders"]}>
+            {cash.suppliers.map((r) => <tr key={r.supplierId}><Td><Link className="underline" href={`/suppliers/${r.supplierId}`}>{r.name}</Link></Td><Td className="num">{formatCents(r.accruedCents)}</Td><Td className="num">{formatCents(r.paidCents)}</Td><Td className={`num ${r.outstandingCents > 0 ? "text-warn" : ""}`}>{formatCents(r.outstandingCents)}</Td><Td className="num">{formatCents(r.upcomingCents)}</Td></tr>)}
+          </Table>
+        </Card>
+      ) : null}
+
+      <div className="mt-6 grid gap-4 lg:grid-cols-2">
+        <Card title="Minimum profitable price / starting bid">
+          <form className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+            <input type="hidden" name="period" value={period} /><input type="hidden" name="scope" value={scope} />
+            <Input name="c_cost" label="Product cost $" defaultValue={sp.c_cost ?? d2(calcIn.productCostCents || 0)} />
+            <Input name="c_ship" label="Supplier shipping $" defaultValue={sp.c_ship ?? "0.00"} />
+            <Input name="c_fulfil" label="Fulfillment $" defaultValue={sp.c_fulfil ?? "3.50"} />
+            <Input name="c_pack" label="Packaging $" defaultValue={sp.c_pack ?? "0.00"} />
+            <Input name="c_label" label="Shipping label $" defaultValue={sp.c_label ?? "0.00"} />
+            <Input name="c_other" label="Other costs $" defaultValue={sp.c_other ?? "0.00"} />
+            <Input name="c_fee" label="TikTok fees %" defaultValue={sp.c_fee ?? String((settings.estReferralFeeBps + settings.estTransactionFeeBps) / 100)} />
+            <Input name="c_profit" label="Required profit $" defaultValue={sp.c_profit ?? d2(settings.minProfitPerOrderCents)} />
+            <Input name="c_margin" label="Required margin %" defaultValue={sp.c_margin ?? String(settings.lowMarginThresholdBps / 100)} />
+            <div className="col-span-2 sm:col-span-3"><Button variant="ghost">Calculate</Button></div>
+          </form>
+          {calc ? (
+            <div className="mt-3 rounded-lg border hairline p-3">
+              <p className="text-2xl font-semibold num">{formatCents(calc.priceCents)}</p>
+              <p className="text-xs text-silver-2">Lowest price that leaves at least {formatCents(calcIn.minProfitCents)} profit{calcIn.minMarginBps ? ` and a ${formatBps(calcIn.minMarginBps)} margin` : ""} ({calc.binding === "margin" ? "margin" : "profit"} target decides).</p>
+              <p className="mt-1 text-xs text-mute">Costs {formatCents(calc.costsCents)} · TikTok fees {formatCents(calc.feesCents)} · profit {formatCents(calc.profitCents)} ({formatBps(calc.marginBps)}). Sales tax is not revenue and is excluded.</p>
+            </div>
+          ) : <p className="mt-3 text-sm text-bad">{calcError}</p>}
+        </Card>
+        <Card title={`SKUs below minimum profit (${belowVariants.length})`}>
+          <p className="mb-2 text-xs text-silver-2">Uses each SKU&apos;s current source: supplier price and fees, packaging, typical label {formatCents(settings.estLabelCostCents)}, TikTok fees, and your required profit {formatCents(settings.minProfitPerOrderCents)}{settings.lowMarginThresholdBps ? ` / margin ${formatBps(settings.lowMarginThresholdBps)}` : ""} (Settings).</p>
+          <Table head={["SKU", "Starting bid", "List", "Minimum"]} empty="Every active SKU meets your minimum profit.">
+            {belowVariants.map((v) => { const p = pricing.get(v.id)!; return <tr key={v.id}><Td className="font-mono text-xs">{v.sku}</Td><Td className={`num ${!p.startingBidOk ? "text-warn" : ""}`}>{formatCents(v.minSellPriceCents)}</Td><Td className={`num ${!p.listOk ? "text-warn" : ""}`}>{formatCents(v.listPriceCents)}</Td><Td className="num">{formatCents(p.min.priceCents)}</Td></tr>; })}
+          </Table>
+        </Card>
+      </div>
 
       <div className="mt-6 grid gap-4 lg:grid-cols-3">
         <Card title="Cost breakdown" className="lg:col-span-2">

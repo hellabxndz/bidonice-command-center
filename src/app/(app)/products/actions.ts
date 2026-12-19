@@ -5,7 +5,7 @@ import { clock } from "@/lib/clock";
 import { audit } from "@/lib/audit";
 import { formAction, zCents, zId, zInt } from "@/lib/actions";
 import { auctionBlockReason } from "@/server/products/auction-policy";
-import { setDropship, setOwned } from "@/server/inventory/dropship";
+import { setDropship, setOfferStatus, setOwned, switchToOffer, upsertOffer } from "@/server/inventory/dropship";
 
 const CATEGORIES = ["TENNIS_BRACELET", "TENNIS_CHAIN", "CUBAN_CHAIN", "PENDANT", "RING", "EARRINGS", "OTHER"] as const;
 
@@ -102,4 +102,21 @@ export const setDropshipAction = formAction("suppliers.manage", z.object({ varia
 export const setOwnedAction = formAction("suppliers.manage", z.object({ variantId: zId }), async (i, user) => {
   await setOwned(user.id, i.variantId);
   return "SKU switched to owned inventory. Receive stock through a purchase order before selling it.";
+}, { path: "/products" });
+
+// ── Supplier sources (multi-supplier, owner) ──
+export const addSourceAction = formAction("suppliers.manage", z.object({ variantId: zId, link: z.string().regex(/^[a-zA-Z0-9_-]+:[a-zA-Z0-9_-]+$/, "Choose a supplier item and warehouse"), status: z.enum(["STANDBY", "ACTIVE"]), priority: zInt.pipe(z.number().min(1).max(1000)).optional() }), async (i, user) => {
+  const [catalogItemId, warehouseId] = i.link.split(":");
+  await upsertOffer(user.id, { variantId: i.variantId, catalogItemId, warehouseId, status: i.status, priority: i.priority });
+  return i.status === "ACTIVE" ? "Supplier source added and selling." : "Supplier source added as standby (compared, not selling).";
+}, { path: "/products" });
+
+export const switchSourceAction = formAction("suppliers.manage", z.object({ offerId: zId }), async (i, user) => {
+  await switchToOffer(user.id, i.offerId);
+  return "Switched: this supplier now sells the SKU. Orders already placed stay with their original supplier.";
+}, { path: "/products" });
+
+export const sourceStatusAction = formAction("suppliers.manage", z.object({ offerId: zId, status: z.enum(["ACTIVE", "STANDBY", "DISABLED"]) }), async (i, user) => {
+  await setOfferStatus(user.id, i.offerId, i.status);
+  return `Source set to ${i.status.toLowerCase()}. Units already sold keep shipping from it.`;
 }, { path: "/products" });

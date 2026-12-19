@@ -51,13 +51,13 @@ export async function skuPricing(variantIds?: string[]) {
 }
 
 /** Side-by-side comparison of every supplier source for a SKU: cost, minimum price, stock, eligibility. */
-export async function compareSources(variantId: string) {
+export async function compareSources(variantId: string, preloadedMetrics?: Map<string, SupplierMetric>) {
   const settings = await getSettings();
   const v = await prisma.productVariant.findUniqueOrThrow({
     where: { id: variantId },
     include: { offers: { include: { warehouse: true, catalogItem: { include: { supplier: true } } }, orderBy: [{ status: "asc" }, { priority: "asc" }] } },
   });
-  const metrics = await supplierMetrics();
+  const metrics = preloadedMetrics ?? (await supplierMetrics());
   return v.offers.map((o) => {
     const inputs = priceInputsFor(settings, o.catalogItem.wholesaleCostCents, o.catalogItem.supplier, v.packagingCostCents);
     const min = minProfitablePrice(inputs);

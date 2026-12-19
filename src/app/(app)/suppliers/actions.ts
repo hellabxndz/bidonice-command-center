@@ -3,11 +3,12 @@ import { z } from "zod";
 import { prisma } from "@/lib/db";
 import { clock } from "@/lib/clock";
 import { audit } from "@/lib/audit";
-import { encrypt, encryptJson, randomToken } from "@/lib/crypto";
+import { decryptJson, encrypt, encryptJson, randomToken } from "@/lib/crypto";
 import { formAction, zBool, zCents, zId, zInt } from "@/lib/actions";
 import { hashPassword } from "@/lib/auth/password";
 import { remirrorSupplier, updateSupplierStock } from "@/server/inventory/dropship";
 import { enqueue } from "@/server/jobs/queue";
+import { CONNECTORS, connectorContext, connectorFor } from "@/server/suppliers/connectors";
 import { loadFeedConfig, saveFeedConfig, syncSupplierStockFeed, type FeedConfig } from "@/server/suppliers/stock-feed";
 
 export const createSupplier = formAction("suppliers.manage", z.object({ name: z.string().min(2).max(120), contactName: z.string().max(120).optional(), email: z.string().email().optional().or(z.literal("")), phone: z.string().max(40).optional(), website: z.string().max(200).optional() }), async (i, user) => {
@@ -134,4 +135,43 @@ export const syncStockNowAction = formAction("suppliers.manage", z.object({ supp
   const r = await syncSupplierStockFeed(i.supplierId);
   if (!r.ok) throw new Error(`Sync failed: ${r.message}`);
   return r.message;
+}, { path: (i) => `/suppliers/${i.supplierId}` });
+
+// ── Supplier connector (which system talks to this supplier) ──
+export const saveConnectorAction = formAction("suppliers.manage", z.object({ supplierId: zId, connectorKey: z.string().max(40) }).passthrough(), async (i, user) => {
+  const connector = CONNECTORS[i.connectorKey];
+  if (!connector) throw new Error("Unknown connector");
+  const current = await prisma.supplier.findUniqueOrThrow({ where: { id: i.supplierId } });
+  const prev = current.connectorKey === connector.key ? (decryptJson<Record<string, string>>(current.connectorConfigEnc) ?? {}) : {};
+  const raw = i as Record<string, unknown>;
+  const config: Record<string, string> = {};
+  for (const fld of connector.configFields) {
+    const v = typeof raw[`cfg_${fld.name}`] === "string" ? String(raw[`cfg_${fld.name}`]).trim().slice(0, 500) : "";
+    // Secrets left blank keep their saved value (they are never sent back to the browser).
+    config[fld.name] = v || (fld.secret ? (prev[fld.name] ?? "") : "");
+  }
+  await prisma.supplier.update({
+    where: { id: i.supplierId },
+    data: { connectorKey: connector.key, connectorConfigEnc: connector.configFields.length ? encryptJson(config) : null, ...(current.connectorKey !== connector.key ? { connectorStateEnc: null } : {}) },
+  });
+  await audit({ actorUserId: user.id, action: "supplier.connector_configured", entityType: "Supplier", entityId: i.supplierId, metadata: { connector: connector.key, fields: Object.keys(config).filter((k) => config[k]) } });
+  const missing = connector.configFields.filter((f) => f.required && !config[f.name]).map((f) => f.label);
+  return missing.length ? `Saved. Still needed: ${missing.join(", ")}.` : "Connector saved. Use “Test connection” to check the credentials.";
+}, { path: (i) => `/suppliers/${i.supplierId}` });
+
+export const testConnectorAction = formAction("suppliers.manage", z.object({ supplierId: zId }), async (i, user) => {
+  const s = await prisma.supplier.findUniqueOrThrow({ where: { id: i.supplierId } });
+  const connector = connectorFor(s);
+  if (!connector.verifyConnection) return "This connector has no remote system to test (portal / webhook / file / manual).";
+  const r = await connector.verifyConnection(connectorContext(s));
+  await audit({ actorUserId: user.id, action: "supplier.connector_tested", entityType: "Supplier", entityId: s.id, metadata: { connector: connector.key, ok: r.ok } });
+  // A successful credential check does not make the integration "connected": order flows stay untested until verified.
+  return `${r.message} Order, label and status flows remain untested until a supervised test order succeeds.`;
+}, { path: (i) => `/suppliers/${i.supplierId}` });
+
+// ── Supplier payments (for payables) ──
+export const recordPaymentAction = formAction("finance.view", z.object({ supplierId: zId, amount: zCents.pipe(z.number().min(1)), paidOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/), reference: z.string().max(120).optional(), note: z.string().max(300).optional() }), async (i, user) => {
+  const p = await prisma.supplierPayment.create({ data: { supplierId: i.supplierId, amountCents: i.amount, paidAt: new Date(`${i.paidOn}T12:00:00Z`), reference: i.reference || null, note: i.note || null, createdById: user.id } });
+  await audit({ actorUserId: user.id, action: "supplier.payment_recorded", entityType: "Supplier", entityId: i.supplierId, metadata: { paymentId: p.id, amountCents: i.amount } });
+  return "Payment recorded.";
 }, { path: (i) => `/suppliers/${i.supplierId}` });

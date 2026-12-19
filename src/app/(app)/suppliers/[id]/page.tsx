@@ -6,6 +6,12 @@ import { formatCents } from "@/lib/money";
 import { Card, PageHeader, StatusBadge, Table, Td, Flash, Input, Select, Textarea, Button, Badge, fmtDate } from "@/components/ui";
 import { addCatalogItem, addInspection, addPortalUser, addWarehouse, approveWarehouse, saveStockFeedAction, syncStockNowAction, updateIntegration, updateStockAction, updateSupplier } from "../actions";
 import { loadFeedConfig, SHOPIFY_API_VERSION } from "@/server/suppliers/stock-feed";
+import { CONNECTORS, connectorFor, connectorReadiness } from "@/server/suppliers/connectors";
+import { CAPABILITY_LABELS, type Capability } from "@/server/suppliers/connectors/types";
+import { supplierMetrics } from "@/server/finance/profitability";
+import { cashPosition } from "@/server/finance/cash";
+import { decryptJson } from "@/lib/crypto";
+import { recordPaymentAction, saveConnectorAction, testConnectorAction } from "../actions";
 import { stockFreshness } from "@/server/inventory/dropship";
 import { getSettings } from "@/server/automation/settings";
 
@@ -22,6 +28,15 @@ export default async function SupplierDetail({ params, searchParams }: { params:
   const costs = can(user.role, "costs.view");
   const canStock = can(user.role, "inventory.manage");
   const maxAge = (await getSettings()).dropshipMaxStockAgeHours;
+  const connector = connectorFor(s);
+  const readiness = connectorReadiness(s);
+  const connectorConfig = manage ? (decryptJson<Record<string, string>>(s.connectorConfigEnc) ?? {}) : {};
+  const metric = (await supplierMetrics()).get(s.id);
+  const showMoney = can(user.role, "finance.view");
+  const balance = showMoney ? (await cashPosition("real")).suppliers.find((r) => r.supplierId === s.id) ?? null : null;
+  const payments = showMoney ? await prisma.supplierPayment.findMany({ where: { supplierId: s.id }, orderBy: { paidAt: "desc" }, take: 10 }) : [];
+  const STATE_TONE = { supported: "ok", documented_untested: "warn", manual: "mute", unsupported: "mute" } as const;
+  const STATE_LABEL = { supported: "Supported", documented_untested: "Documented, not yet verified", manual: "Manual / portal", unsupported: "Not available" } as const;
   const ttWarehouses = await prisma.tikTokWarehouse.findMany();
   const stats = await prisma.fulfillmentAssignment.groupBy({ by: ["status"], where: { supplierId: s.id }, _count: true });
   const owned = await prisma.inventoryBalance.aggregate({ where: { warehouse: { supplierId: s.id }, variant: { fulfillmentType: "OWNED" } }, _sum: { onHand: true, reserved: true } });
@@ -79,13 +94,62 @@ export default async function SupplierDetail({ params, searchParams }: { params:
         </Card>
       </div>
 
+      <div className="mt-4 grid gap-4 lg:grid-cols-2">
+        <Card title="Connector & capabilities">
+          <p className="mb-2 text-xs text-silver-2">{connector.description}</p>
+          {readiness.untested.length ? <p className="mb-2 text-xs text-warn">Not connected for live use: {readiness.untested.length} capability(ies) are implemented from the supplier&apos;s documentation but have not been verified with a real account yet.</p> : null}
+          <Table head={["Capability", "Status"]}>
+            {(Object.keys(CAPABILITY_LABELS) as Capability[]).map((k) => <tr key={k}><Td className="text-xs">{CAPABILITY_LABELS[k]}</Td><Td><Badge tone={STATE_TONE[readiness.caps[k]]}>{STATE_LABEL[readiness.caps[k]]}</Badge></Td></tr>)}
+          </Table>
+          {manage ? (
+            <>
+              <form action={saveConnectorAction} className="mt-3 grid gap-2 sm:grid-cols-2">
+                <input type="hidden" name="supplierId" value={s.id} />
+                <div className="sm:col-span-2"><Select name="connectorKey" label="Connector" defaultValue={s.connectorKey} options={Object.values(CONNECTORS).map((c) => ({ value: c.key, label: c.label }))} /></div>
+                {connector.configFields.map((fld) => (
+                  <Input key={fld.name} name={`cfg_${fld.name}`} label={`${fld.label}${fld.required ? " *" : ""}`} type={fld.secret ? "password" : "text"} defaultValue={fld.secret ? "" : (connectorConfig[fld.name] ?? "")} placeholder={fld.secret && connectorConfig[fld.name] ? "•••• saved — leave blank to keep" : fld.placeholder} title={fld.help} />
+                ))}
+                <div className="flex gap-2 sm:col-span-2"><Button variant="ghost">Save connector</Button></div>
+                <p className="text-[11px] text-mute sm:col-span-2">After choosing a different connector, save once to see its settings.{connector.verifyWebhook ? ` Supplier webhook URL: /api/suppliers/${s.slug}/connector-webhook` : ""}</p>
+              </form>
+              {connector.verifyConnection ? <form action={testConnectorAction} className="mt-2"><input type="hidden" name="supplierId" value={s.id} /><button className="text-xs underline">Test connection</button></form> : null}
+            </>
+          ) : null}
+        </Card>
+        <Card title="Reliability (last 90 days, real orders)">
+          {metric && metric.assignments > 0 ? (
+            <dl className="grid grid-cols-2 gap-2 text-sm">
+              <dt className="text-silver-2">Score</dt><dd>{metric.score === null ? "needs 5+ orders" : `${metric.score}/100`}</dd>
+              <dt className="text-silver-2">Orders</dt><dd>{metric.assignments}</dd>
+              <dt className="text-silver-2">Acknowledged on time</dt><dd>{metric.ackOnTimePct ?? "—"}%{metric.avgAckHours !== null ? ` · avg ${metric.avgAckHours}h` : ""}</dd>
+              <dt className="text-silver-2">Shipped before deadline</dt><dd>{metric.shippedOnTimePct ?? "—"}%</dd>
+              <dt className="text-silver-2">Rejected</dt><dd>{metric.rejectionPct ?? "—"}%</dd>
+              <dt className="text-silver-2">Orders with issues</dt><dd>{metric.issuePct ?? "—"}%</dd>
+              <dt className="text-silver-2">Problem packages</dt><dd>{metric.problemPackages}</dd>
+              <dt className="text-silver-2">Inventory sync</dt><dd>{metric.syncOk === null ? "not configured" : metric.syncOk ? "healthy" : "failing"}</dd>
+            </dl>
+          ) : <p className="text-sm text-mute">No real orders yet. Metrics appear after this supplier fulfils real orders (simulated orders are not counted).</p>}
+          {showMoney ? (
+            <div className="mt-4 border-t hairline pt-3">
+              <h4 className="mb-2 text-xs uppercase tracking-widest text-mute">Payments</h4>
+              <p className="text-sm">Owed now: <b className="num">{formatCents(Math.max(0, balance?.outstandingCents ?? 0))}</b> <span className="text-xs text-mute">· coming due for unshipped orders {formatCents(balance?.upcomingCents ?? 0)}</span></p>
+              <ul className="mt-2 space-y-1 text-xs text-silver-2">{payments.map((p) => <li key={p.id}>{fmtDate(p.paidAt)} — {formatCents(p.amountCents)} {p.reference ? `· ${p.reference}` : ""}</li>)}{payments.length === 0 ? <li className="text-mute">No payments recorded.</li> : null}</ul>
+              <form action={recordPaymentAction} className="mt-2 grid gap-2 sm:grid-cols-4 sm:items-end">
+                <input type="hidden" name="supplierId" value={s.id} />
+                <Input name="amount" label="Amount $" required /><Input name="paidOn" label="Paid on" type="date" required /><Input name="reference" label="Reference" /><Button variant="ghost">Record</Button>
+              </form>
+            </div>
+          ) : null}
+        </Card>
+      </div>
+
       {manage ? (() => {
         const fc = loadFeedConfig(s);
         const feed = fc && (fc.type === "CSV_URL" || fc.type === "JSON_URL") ? fc : null;
         const shop = fc && fc.type === "SHOPIFY" ? fc : null;
         return (
           <Card title="Automatic inventory sync (dropship)" className="mt-4" actions={s.stockFeedType ? <form action={syncStockNowAction}><input type="hidden" name="supplierId" value={s.id} /><button className="text-xs underline">Sync now</button></form> : null}>
-            <p className="mb-2 text-xs text-silver-2">BidOnIce pulls this supplier&apos;s stock on a schedule and matches it by supplier SKU. This is catalog planning and sandbox stock, not owned inventory eligible for live US sales. Missing items in a full feed drop to zero.</p>
+            <p className="mb-2 text-xs text-silver-2">BidOnIce pulls this supplier&apos;s stock on a schedule and matches it by supplier SKU. Dropship SKUs sell from this stock (never counted as owned inventory); live orders need this supplier's approved US warehouse. Missing items in a full feed drop to zero.</p>
             {s.stockFeedType ? (
               <p className={`mb-3 text-sm ${s.lastStockSyncOk === false ? "text-bad" : "text-silver"}`}>
                 <Badge tone={s.lastStockSyncOk === false ? "bad" : s.lastStockSyncOk ? "ok" : "mute"}>{s.stockFeedType.replace("_", " ")}</Badge>{" "}
@@ -154,7 +218,7 @@ export default async function SupplierDetail({ params, searchParams }: { params:
 
       <div className="mt-4 grid gap-4 lg:grid-cols-2">
         <Card title="Wholesale catalog (supplier's stock — not owned)">
-          <p className="mb-2 text-xs text-silver-2">Items linked to a <b>dropship</b> SKU use this count in the sandbox. Keep it current via a feed, portal or signed webhook. Live orders use separate owned inventory balances.</p>
+          <p className="mb-2 text-xs text-silver-2">Items that are an <b>active source</b> for a dropship SKU sell from this count. Keep it current via a feed, connector, portal or signed webhook; unknown stock sells nothing.</p>
           <Table head={["Supplier SKU", "Name", ...(costs ? ["Wholesale"] : []), "Dropship SKU", "Supplier stock", "Updated", ...(canStock ? ["Set stock"] : [])]}>
             {s.catalog.map((ci) => {
               const fresh = ci.variants.length > 0 ? stockFreshness(ci.stockUpdatedAt, maxAge) : "fresh";
