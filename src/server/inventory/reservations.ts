@@ -26,21 +26,27 @@ export async function tryReserve(tx: Tx, args: { orderLineId: string; variantId:
   return true;
 }
 
-/** Candidate warehouses with enough available stock, best first. */
+/**
+ * Candidate warehouses with enough sellable stock, best first. Live orders must name the warehouse
+ * TikTok assigned (it is binding). DROPSHIP SKUs only sell at warehouses of their ACTIVE supplier
+ * sources, preferred by source priority; owned SKUs prefer their default supplier.
+ */
 export async function candidateWarehouses(tx: Tx, variantId: string, quantity: number, opts: { requiredWarehouseId?: string | null; preferredSupplierId?: string | null; live?: boolean }) {
-  const variant = await tx.productVariant.findUnique({ where: { id: variantId }, include: { product: true, supplierCatalogItem: true } });
+  const variant = await tx.productVariant.findUnique({ where: { id: variantId }, include: { product: true, offers: { include: { catalogItem: { select: { supplierId: true, stockUpdatedAt: true } } } } } });
   if (!variant || variant.product.status !== "ACTIVE" || !variant.active || (opts.live && !opts.requiredWarehouseId)) return [];
   const settings = await getSettings(tx);
-  // DROPSHIP: only the supplier's linked warehouse sells this SKU (its balance mirrors supplier stock).
-  const dropshipOnly = variant?.fulfillmentType === "DROPSHIP" ? (variant.dropshipWarehouseId ?? "__none__") : null;
-  if (dropshipOnly && opts.requiredWarehouseId && opts.requiredWarehouseId !== dropshipOnly) return [];
+  const dropship = variant.fulfillmentType === "DROPSHIP";
+  const activeWarehouses = dropship ? variant.offers.filter((o) => o.status === "ACTIVE").map((o) => o.warehouseId) : null;
+  if (activeWarehouses && opts.requiredWarehouseId && !activeWarehouses.includes(opts.requiredWarehouseId)) return [];
   const balances = await tx.inventoryBalance.findMany({
-    where: { variantId, warehouse: { active: true }, ...(dropshipOnly ? { warehouseId: dropshipOnly } : opts.requiredWarehouseId ? { warehouseId: opts.requiredWarehouseId } : {}) },
+    where: { variantId, warehouse: { active: true }, ...(opts.requiredWarehouseId ? { warehouseId: opts.requiredWarehouseId } : activeWarehouses ? { warehouseId: { in: activeWarehouses } } : {}) },
     include: { warehouse: { include: { supplier: true } } },
   });
+  const priority = (warehouseId: string) => variant.offers.find((o) => o.status === "ACTIVE" && o.warehouseId === warehouseId)?.priority ?? 1000;
   return balances
     .filter((b) => sourceSellableQuantity(variant, b, { live: Boolean(opts.live), maxStockAgeHours: settings.dropshipMaxStockAgeHours, now: clock.ms() }) >= quantity)
     .sort((a, b) => {
+      if (dropship && priority(a.warehouseId) !== priority(b.warehouseId)) return priority(a.warehouseId) - priority(b.warehouseId);
       const pa = a.warehouse.supplierId === opts.preferredSupplierId ? 0 : 1;
       const pb = b.warehouse.supplierId === opts.preferredSupplierId ? 0 : 1;
       if (pa !== pb) return pa - pb;
@@ -48,6 +54,13 @@ export async function candidateWarehouses(tx: Tx, variantId: string, quantity: n
       return b.onHand - b.reserved - (a.onHand - a.reserved) || a.warehouseId.localeCompare(b.warehouseId);
     })
     .map((b) => b.warehouseId);
+}
+
+/** Unit cost of a line routed to this warehouse: the supplier source's wholesale price for dropship, else landed owned cost. */
+export async function unitCostAt(tx: Tx, variantId: string, warehouseId: string): Promise<number> {
+  const v = await tx.productVariant.findUniqueOrThrow({ where: { id: variantId }, include: { offers: { where: { warehouseId, status: "ACTIVE" }, include: { catalogItem: true }, take: 1 } } });
+  if (v.fulfillmentType === "DROPSHIP" && v.offers[0]) return v.offers[0].catalogItem.wholesaleCostCents;
+  return v.wholesaleCostCents + v.importCostCents;
 }
 
 export async function releaseReservation(tx: Tx, orderLineId: string, reason: string) {

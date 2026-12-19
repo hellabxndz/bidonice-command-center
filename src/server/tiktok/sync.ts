@@ -54,8 +54,8 @@ export async function syncWarehouses(shopDbId: string) {
 }
 
 /**
- * Pushes available stock to TikTok per mapped warehouse. Live stock is strictly owned,
- * domestic, approved and supplier-authorized. Sandbox may test fresh supplier stock.
+ * Pushes sellable stock to TikTok per mapped warehouse: owned stock, or a dropship SKU's ACTIVE
+ * supplier source with fresh counts. Live stock must be at an approved, onboarded US warehouse.
  * Ineligible or inactive mapped balances are explicitly published as zero, not omitted.
  */
 export async function pushInventory(shopDbId: string) {
@@ -65,7 +65,7 @@ export async function pushInventory(shopDbId: string) {
   const live = !shop.isMock && !decision.simulated;
   const settings = await getSettings();
   const mapped = live ? new Set((await prisma.tikTokWarehouse.findMany({ where: { shopId: shop.id }, select: { id: true } })).map((w) => w.id)) : null;
-  const variants = await prisma.productVariant.findMany({ where: { tiktokSkuId: { not: null }, product: { tiktokProductId: { not: null } } }, include: { product: true, supplierCatalogItem: true, balances: { include: { warehouse: { include: { supplier: true } } } } } });
+  const variants = await prisma.productVariant.findMany({ where: { tiktokSkuId: { not: null }, product: { tiktokProductId: { not: null } } }, include: { product: true, offers: { include: { catalogItem: { select: { supplierId: true, stockUpdatedAt: true } } } }, balances: { include: { warehouse: { include: { supplier: true } } } } } });
   const byProduct = new Map<string, Array<{ skuId: string; warehouseId: string; quantity: number }>>();
   for (const v of variants) {
     for (const b of v.balances.filter((x) => x.warehouse.tiktokWarehouseId && (!mapped || mapped.has(x.warehouse.tiktokWarehouseId)))) {

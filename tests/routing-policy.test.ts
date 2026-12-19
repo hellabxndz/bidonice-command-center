@@ -6,8 +6,9 @@ const source: FulfillmentSource = {
   active: true, country: "US", isApprovedShipFrom: true, tiktokWarehouseId: "TTW-A", supplierId: "A",
   supplier: { active: true, integrationStatus: "ACTIVE", partnershipConfirmed: true, approvedForCustomerData: true },
 };
-const owned: RoutingVariant = { active: true, fulfillmentType: "OWNED", dropshipWarehouseId: null, supplierCatalogItem: null };
-const dropship: RoutingVariant = { active: true, fulfillmentType: "DROPSHIP", dropshipWarehouseId: "warehouse-a", supplierCatalogItem: { supplierId: "A", stockUpdatedAt: new Date(now) } };
+const owned: RoutingVariant = { active: true, fulfillmentType: "OWNED", offers: [] };
+const offerA = { warehouseId: "warehouse-a", status: "ACTIVE", catalogItem: { supplierId: "A", stockUpdatedAt: new Date(now) } };
+const dropship: RoutingVariant = { active: true, fulfillmentType: "DROPSHIP", offers: [offerA] };
 const balance: RoutingBalance = { warehouseId: "warehouse-a", onHand: 7, reserved: 2, warehouse: source };
 const live = { live: true, now, maxStockAgeHours: 24 };
 const demo = { ...live, live: false };
@@ -29,13 +30,22 @@ describe("supplier routing policy", () => {
   ])("rejects a non-authorized source %#", warehouse => {
     expect(sourceSellableQuantity(owned, { ...balance, warehouse }, live)).toBe(0);
   });
-  it("never publishes supplier-owned catalog stock in live mode", () => {
-    expect(sourceSellableQuantity(dropship, balance, live)).toBe(0);
+  it("sells a domestic supplier's fresh stock live only from an approved, onboarded US source", () => {
+    // TikTok US allows third-party warehouses listed in Seller Center; cross-border is not permitted.
+    expect(sourceSellableQuantity(dropship, balance, live)).toBe(5);
+    expect(sourceSellableQuantity(dropship, { ...balance, warehouse: { ...source, country: "CN" } }, live)).toBe(0);
+    expect(sourceSellableQuantity(dropship, { ...balance, warehouse: { ...source, isApprovedShipFrom: false } }, live)).toBe(0);
+    expect(sourceSellableQuantity(dropship, { ...balance, warehouse: { ...source, supplier: { ...source.supplier, partnershipConfirmed: false } } }, live)).toBe(0);
     expect(sourceSellableQuantity(dropship, balance, demo)).toBe(5);
+  });
+  it("never sells through standby or disabled supplier sources", () => {
+    expect(sourceSellableQuantity({ ...dropship, offers: [{ ...offerA, status: "STANDBY" }] }, balance, demo)).toBe(0);
+    expect(sourceSellableQuantity({ ...dropship, offers: [{ ...offerA, status: "DISABLED" }] }, balance, demo)).toBe(0);
   });
   it("blocks stale, missing and wrongly linked catalog stock", () => {
     expect(sourceSellableQuantity(dropship, balance, { ...demo, now: now + 25 * 3_600_000 })).toBe(0);
-    expect(sourceSellableQuantity({ ...dropship, supplierCatalogItem: null }, balance, demo)).toBe(0);
+    expect(sourceSellableQuantity({ ...dropship, offers: [] }, balance, demo)).toBe(0);
+    expect(sourceSellableQuantity({ ...dropship, offers: [{ ...offerA, catalogItem: { supplierId: "A", stockUpdatedAt: null } }] }, balance, demo)).toBe(0);
     expect(sourceSellableQuantity(dropship, { ...balance, warehouseId: "warehouse-b" }, demo)).toBe(0);
     expect(sourceSellableQuantity(dropship, { ...balance, warehouse: { ...source, supplierId: "B" } }, demo)).toBe(0);
   });

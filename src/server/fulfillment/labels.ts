@@ -92,7 +92,8 @@ export async function purchaseLabel(packageId: string): Promise<LabelOutcome> {
     if (!pkg.supplier.partnershipConfirmed || pkg.supplier.integrationStatus !== "ACTIVE") throw new PermanentError(`Supplier ${pkg.supplier.name} is not an onboarded, ACTIVE partner`);
     if (!shop.isMock) {
       if (pkg.warehouse.supplierId !== pkg.supplierId || !domesticSourceReady({ ...pkg.warehouse, supplier: pkg.supplier })) throw new PermanentError("Cannot purchase a real label for a non-approved or inactive US fulfillment source");
-      if (pkg.lines.some((l) => l.variant?.fulfillmentType !== "OWNED" || l.order.tiktokWarehouseId !== pkg!.warehouse.tiktokWarehouseId)) throw new PermanentError("Cannot purchase a real label for supplier-reported stock or a missing/mismatched TikTok ship-from assignment");
+      // TikTok requires shipping from the warehouse it assigned to each order.
+      if (pkg.lines.some((l) => l.order.tiktokWarehouseId !== pkg!.warehouse.tiktokWarehouseId)) throw new PermanentError("Cannot purchase a real label: an order's TikTok ship-from warehouse is missing or does not match this package's warehouse");
     }
   }
 

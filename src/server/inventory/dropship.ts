@@ -2,68 +2,147 @@ import { prisma, type Tx } from "@/lib/db";
 import { clock, HOUR } from "@/lib/clock";
 import { audit } from "@/lib/audit";
 import { ForbiddenError, PermanentError } from "@/lib/errors";
+import type { OfferStatus } from "@/generated/prisma/enums";
 import { notify } from "../notifications/notify";
 import { ensureBalance } from "./reservations";
 import { getSettings } from "../automation/settings";
 
 /**
- * DROPSHIP mode: a variant is sold from a supplier's stock instead of BidOnIce-owned stock.
+ * Supplier-sourced (DROPSHIP) SKUs, independent of any single supplier.
  *
- * The supplier-reported quantity of the linked catalog item is mirrored into the variant's
- * InventoryBalance at the supplier's warehouse, so the normal reservation path (one conditional
- * UPDATE per line, all-or-nothing per order, DB CHECK constraints) protects against overselling
- * the supplier's stock exactly as it does for owned stock. These balances are never counted as
- * owned inventory (valuation, purchase orders, restock) because the variant is DROPSHIP.
+ * A SKU can have several SupplierOffers: a supplier catalog item (their SKU, wholesale cost and
+ * reported stock) at one of that supplier's warehouses. ACTIVE offers sell; STANDBY offers are
+ * linked backups used for price comparison; switching supplier is a status change, never code.
+ *
+ * Each ACTIVE offer's reported quantity is mirrored into the SKU's InventoryBalance at the offer's
+ * warehouse, so the normal reservation path (one conditional UPDATE per line, all-or-nothing per
+ * order, DB CHECK constraints) protects supplier stock from overselling exactly like owned stock.
+ * These balances are never counted as owned inventory (valuation, purchase orders, restock).
  *
  * Invariants:
- *  - one DROPSHIP variant per catalog item (two variants mirroring the same stock would double-sell it);
- *  - mirrored onHand = max(reported, reserved): units already committed to paid orders are never
- *    taken away by a lower supplier count — instead a critical alert is raised.
+ *  - a catalog item is ACTIVE for at most one SKU (two SKUs mirroring the same stock would double-sell it);
+ *  - mirrored onHand = max(sellable, reserved): units already committed to paid orders are never taken
+ *    away — by a lower count, a stale count, or a supplier switch. In-flight orders keep their source.
+ *  - an order is never silently moved to another supplier or warehouse; routing picks among ACTIVE
+ *    sources only (and live orders must use the warehouse TikTok assigned).
  */
 
+type Actor = string | null;
 
-export async function setDropship(userId: string, input: { variantId: string; catalogItemId: string; warehouseId: string }) {
-  await prisma.$transaction(async (tx) => {
-    const variant = await tx.productVariant.findUniqueOrThrow({ where: { id: input.variantId }, include: { balances: true } });
+async function lockCatalogItem(tx: Tx, catalogItemId: string) {
+  await tx.$queryRaw`SELECT 1 FROM "SupplierCatalogItem" WHERE "id" = ${catalogItemId} FOR UPDATE`;
+}
+
+async function assertCanActivate(tx: Tx, offer: { id?: string; variantId: string; catalogItemId: string }) {
+  await lockCatalogItem(tx, offer.catalogItemId);
+  const clash = await tx.supplierOffer.findFirst({ where: { catalogItemId: offer.catalogItemId, status: "ACTIVE", NOT: { variantId: offer.variantId } }, include: { variant: { select: { sku: true } }, catalogItem: { select: { supplierSku: true } } } });
+  if (clash) throw new PermanentError(`Catalog item ${clash.catalogItem.supplierSku} is already selling as ${clash.variant.sku}. One SKU per supplier item prevents selling the same stock twice.`);
+  const variant = await tx.productVariant.findUniqueOrThrow({ where: { id: offer.variantId }, include: { balances: true } });
+  if (variant.fulfillmentType === "OWNED") {
+    const owned = variant.balances.filter((b) => b.onHand > 0 || b.reserved > 0 || b.inTransit > 0 || b.returned > 0);
+    if (owned.length) throw new PermanentError("This SKU still has owned stock (on hand, reserved, inbound or returned). Sell or move it first, or create a separate dropship SKU.");
+  }
+}
+
+/** Keeps the SKU's "primary source" fields (shown in lists, used for cost estimates) in step with its offers. */
+async function refreshPrimary(tx: Tx, variantId: string) {
+  const primary = await tx.supplierOffer.findFirst({ where: { variantId, status: "ACTIVE" }, orderBy: [{ priority: "asc" }, { createdAt: "asc" }], include: { catalogItem: true } });
+  if (primary) {
+    await tx.productVariant.update({ where: { id: variantId }, data: { fulfillmentType: "DROPSHIP", supplierCatalogItemId: primary.catalogItemId, dropshipWarehouseId: primary.warehouseId, defaultSupplierId: primary.catalogItem.supplierId, wholesaleCostCents: primary.catalogItem.wholesaleCostCents, importCostCents: 0 } });
+  } else {
+    await tx.productVariant.update({ where: { id: variantId }, data: { dropshipWarehouseId: null } });
+  }
+}
+
+/** Adds (or updates) a supplier source for a SKU. New sources start as STANDBY unless activated. */
+export async function upsertOffer(userId: Actor, input: { variantId: string; catalogItemId: string; warehouseId: string; status?: OfferStatus; priority?: number; note?: string }) {
+  return prisma.$transaction(async (tx) => {
     const item = await tx.supplierCatalogItem.findUniqueOrThrow({ where: { id: input.catalogItemId } });
-    // Serialize links to the same catalog item so two SKUs can never claim it concurrently.
-    await tx.$queryRaw`SELECT 1 FROM "SupplierCatalogItem" WHERE "id" = ${item.id} FOR UPDATE`;
     const wh = await tx.warehouse.findUniqueOrThrow({ where: { id: input.warehouseId } });
     if (wh.supplierId !== item.supplierId) throw new PermanentError("The warehouse must belong to the same supplier as the catalog item.");
     if (!wh.active) throw new PermanentError("That warehouse is inactive.");
-    const other = await tx.productVariant.findFirst({ where: { supplierCatalogItemId: item.id, fulfillmentType: "DROPSHIP", NOT: { id: variant.id } } });
-    if (other) throw new PermanentError(`Catalog item ${item.supplierSku} is already dropshipped as ${other.sku}. One SKU per supplier item prevents selling the same stock twice.`);
-    if (variant.fulfillmentType === "OWNED") {
-      const owned = variant.balances.filter((b) => b.onHand > 0 || b.reserved > 0 || b.inTransit > 0 || b.returned > 0);
-      if (owned.length) throw new PermanentError("This SKU still has owned stock (on hand, reserved, inbound or returned). Sell or move it first, or create a separate dropship SKU.");
-    } else {
-      const changingSource = variant.supplierCatalogItemId !== item.id || variant.dropshipWarehouseId !== wh.id;
-      if (changingSource && variant.balances.some((b) => b.reserved > 0)) throw new PermanentError("Orders are still reserved against the previous supplier item. Wait until they ship before relinking.");
-      // The previous supplier location no longer sells this SKU.
-      for (const b of variant.balances.filter((b) => b.warehouseId !== wh.id)) {
-        await tx.inventoryBalance.update({ where: { id: b.id }, data: { onHand: 0 } });
-      }
+    const status = input.status ?? "STANDBY";
+    if (status === "ACTIVE") await assertCanActivate(tx, input);
+    const existing = await tx.supplierOffer.findUnique({ where: { variantId_catalogItemId: { variantId: input.variantId, catalogItemId: item.id } } });
+    if (existing && existing.warehouseId !== wh.id) {
+      // Moving a source to another warehouse: the old location stops selling new units (committed ones stay).
+      await setBalanceToCommitted(tx, input.variantId, existing.warehouseId);
     }
-    await tx.productVariant.update({
-      where: { id: variant.id },
-      data: { fulfillmentType: "DROPSHIP", supplierCatalogItemId: item.id, dropshipWarehouseId: wh.id, defaultSupplierId: item.supplierId, wholesaleCostCents: item.wholesaleCostCents, importCostCents: 0 },
+    const offer = await tx.supplierOffer.upsert({
+      where: { variantId_catalogItemId: { variantId: input.variantId, catalogItemId: item.id } },
+      create: { variantId: input.variantId, catalogItemId: item.id, warehouseId: wh.id, status, priority: input.priority ?? 100, note: input.note },
+      update: { warehouseId: wh.id, status, ...(input.priority !== undefined ? { priority: input.priority } : {}), ...(input.note !== undefined ? { note: input.note } : {}) },
     });
-    await ensureBalance(tx, variant.id, wh.id);
-    await mirrorStock(tx, item.id, null);
-    await audit({ actorUserId: userId, action: "variant.set_dropship", entityType: "ProductVariant", entityId: variant.id, metadata: { catalogItemId: item.id, supplierSku: item.supplierSku, warehouseId: wh.id } }, tx);
+    if (status === "ACTIVE") await tx.productVariant.update({ where: { id: input.variantId }, data: { fulfillmentType: "DROPSHIP" } });
+    await ensureBalance(tx, input.variantId, wh.id);
+    await refreshPrimary(tx, input.variantId);
+    await mirrorStock(tx, item.id, userId);
+    await audit({ actorUserId: userId, action: existing ? "offer.updated" : "offer.added", entityType: "ProductVariant", entityId: input.variantId, metadata: { offerId: offer.id, supplierId: item.supplierId, supplierSku: item.supplierSku, warehouseId: wh.id, status } }, tx);
+    return offer;
   });
 }
 
-export async function setOwned(userId: string, variantId: string) {
+/** Changes one source's status. Deactivating never strands paid orders: their units stay reserved. */
+export async function setOfferStatus(userId: Actor, offerId: string, status: OfferStatus) {
   await prisma.$transaction(async (tx) => {
-    const variant = await tx.productVariant.findUniqueOrThrow({ where: { id: variantId }, include: { balances: true } });
+    const offer = await tx.supplierOffer.findUniqueOrThrow({ where: { id: offerId } });
+    if (status === "ACTIVE") await assertCanActivate(tx, offer);
+    await tx.supplierOffer.update({ where: { id: offerId }, data: { status } });
+    if (status === "ACTIVE") await tx.productVariant.update({ where: { id: offer.variantId }, data: { fulfillmentType: "DROPSHIP" } });
+    await refreshPrimary(tx, offer.variantId);
+    await mirrorStock(tx, offer.catalogItemId, userId);
+    await audit({ actorUserId: userId, action: "offer.status_changed", entityType: "ProductVariant", entityId: offer.variantId, metadata: { offerId, status } }, tx);
+  });
+}
+
+/**
+ * Switches a SKU to sell from one supplier source: it becomes the only ACTIVE (primary) source and
+ * the others go to STANDBY. Orders already placed keep the source they were routed to.
+ */
+export async function switchToOffer(userId: Actor, offerId: string) {
+  await prisma.$transaction(async (tx) => {
+    const target = await tx.supplierOffer.findUniqueOrThrow({ where: { id: offerId }, include: { catalogItem: true } });
+    await assertCanActivate(tx, target);
+    const others = await tx.supplierOffer.findMany({ where: { variantId: target.variantId, status: "ACTIVE", NOT: { id: target.id } } });
+    for (const o of others) await tx.supplierOffer.update({ where: { id: o.id }, data: { status: "STANDBY" } });
+    await tx.supplierOffer.update({ where: { id: target.id }, data: { status: "ACTIVE", priority: 1 } });
+    await tx.productVariant.update({ where: { id: target.variantId }, data: { fulfillmentType: "DROPSHIP" } });
+    await refreshPrimary(tx, target.variantId);
+    for (const catalogItemId of new Set([target.catalogItemId, ...others.map((o) => o.catalogItemId)])) await mirrorStock(tx, catalogItemId, userId);
+    await audit({ actorUserId: userId, action: "offer.switched", entityType: "ProductVariant", entityId: target.variantId, metadata: { toOfferId: target.id, toSupplierId: target.catalogItem.supplierId, standby: others.map((o) => o.id) } }, tx);
+  });
+}
+
+/** Compatibility helper: sell this SKU from exactly this supplier item and warehouse. */
+export async function setDropship(userId: Actor, input: { variantId: string; catalogItemId: string; warehouseId: string }) {
+  // Check before creating anything, so a refused link leaves no stray source behind.
+  await prisma.$transaction(async (tx) => {
+    const item = await tx.supplierCatalogItem.findUniqueOrThrow({ where: { id: input.catalogItemId } });
+    const wh = await tx.warehouse.findUniqueOrThrow({ where: { id: input.warehouseId } });
+    if (wh.supplierId !== item.supplierId) throw new PermanentError("The warehouse must belong to the same supplier as the catalog item.");
+    await assertCanActivate(tx, input);
+  });
+  const offer = await upsertOffer(userId, { ...input, status: "STANDBY" });
+  await switchToOffer(userId, offer.id);
+  return offer;
+}
+
+/** Back to owned inventory: all supplier sources stop selling new units (committed units still ship). */
+export async function setOwned(userId: Actor, variantId: string) {
+  await prisma.$transaction(async (tx) => {
+    const variant = await tx.productVariant.findUniqueOrThrow({ where: { id: variantId } });
     if (variant.fulfillmentType === "OWNED") return;
-    if (variant.balances.some((b) => b.reserved > 0)) throw new PermanentError("Orders are still reserved against the supplier's stock. Wait until they ship.");
-    // Supplier stock is not BidOnIce's: drop the mirrored quantity entirely.
-    for (const b of variant.balances) await tx.inventoryBalance.update({ where: { id: b.id }, data: { onHand: 0 } });
+    const offers = await tx.supplierOffer.findMany({ where: { variantId } });
+    for (const o of offers) await tx.supplierOffer.update({ where: { id: o.id }, data: { status: "DISABLED" } });
+    for (const b of await tx.inventoryBalance.findMany({ where: { variantId } })) await tx.inventoryBalance.update({ where: { id: b.id }, data: { onHand: b.reserved } });
     await tx.productVariant.update({ where: { id: variantId }, data: { fulfillmentType: "OWNED", dropshipWarehouseId: null } });
     await audit({ actorUserId: userId, action: "variant.set_owned", entityType: "ProductVariant", entityId: variantId }, tx);
   });
+}
+
+async function setBalanceToCommitted(tx: Tx, variantId: string, warehouseId: string) {
+  const b = await tx.inventoryBalance.findUnique({ where: { variantId_warehouseId: { variantId, warehouseId } } });
+  if (b && b.onHand !== b.reserved) await tx.inventoryBalance.update({ where: { id: b.id }, data: { onHand: b.reserved } });
 }
 
 export type StockFreshness = "fresh" | "aging" | "paused";
@@ -110,7 +189,7 @@ export async function updateSupplierStock(input: { catalogItemId?: string; suppl
  * feed are set to 0 (discontinued / sold out) rather than left at a stale number.
  */
 export async function applyStockCounts(supplierId: string, counts: Map<string, number>, opts: { via: Via; actorUserId?: string | null; missingAsZero?: boolean }) {
-  const items = await prisma.supplierCatalogItem.findMany({ where: { supplierId }, include: { variants: { where: { fulfillmentType: "DROPSHIP" }, select: { id: true } } } });
+  const items = await prisma.supplierCatalogItem.findMany({ where: { supplierId }, include: { offers: { where: { status: "ACTIVE" }, select: { id: true } } } });
   const known = new Set(items.map((i) => i.supplierSku));
   const unknown = [...counts.keys()].filter((k) => !known.has(k));
   const missing: string[] = [];
@@ -120,7 +199,7 @@ export async function applyStockCounts(supplierId: string, counts: Map<string, n
   for (const item of items) {
     let qty = counts.get(item.supplierSku);
     if (qty === undefined) {
-      if (!opts.missingAsZero || item.variants.length === 0) continue;
+      if (!opts.missingAsZero || item.offers.length === 0) continue;
       missing.push(item.supplierSku);
       qty = 0;
     }
@@ -149,23 +228,26 @@ async function notifyShortfalls(shortfalls: Shortfall[]) {
  *   onHand   = max(sellable, reserved)   (units already committed to paid orders are never removed)
  */
 async function mirrorStock(tx: Tx, catalogItemId: string, actorUserId: string | null) {
-  const item = await tx.supplierCatalogItem.findUniqueOrThrow({ where: { id: catalogItemId }, include: { supplier: { select: { stockBufferUnits: true } } } });
-  const variants = await tx.productVariant.findMany({ where: { supplierCatalogItemId: item.id, fulfillmentType: "DROPSHIP", dropshipWarehouseId: { not: null } } });
-  if (variants.length === 0) return [];
+  const item = await tx.supplierCatalogItem.findUniqueOrThrow({ where: { id: catalogItemId }, include: { supplier: { select: { stockBufferUnits: true, active: true } } } });
+  const offers = await tx.supplierOffer.findMany({ where: { catalogItemId: item.id, variant: { fulfillmentType: "DROPSHIP" } }, include: { variant: true } });
+  if (offers.length === 0) return [];
   const settings = await getSettings(tx);
   const shortfalls: Shortfall[] = [];
   const reported = item.supplierReportedStock ?? 0; // unknown stock is treated as none: never sell blind
   const paused = stockFreshness(item.stockUpdatedAt, settings.dropshipMaxStockAgeHours) === "paused";
   const sellable = paused ? 0 : Math.max(0, reported - item.supplier.stockBufferUnits);
-  for (const v of variants) {
-    const balance = await ensureBalance(tx, v.id, v.dropshipWarehouseId!);
+  for (const offer of offers) {
+    const v = offer.variant;
+    const selling = offer.status === "ACTIVE" && item.supplier.active;
+    const balance = await ensureBalance(tx, v.id, offer.warehouseId);
     // Lock the row so a concurrent reservation cannot interleave with the mirror.
     const [row] = await tx.$queryRaw<{ onHand: number; reserved: number }[]>`SELECT "onHand", "reserved" FROM "InventoryBalance" WHERE "id" = ${balance.id} FOR UPDATE`;
-    const next = Math.max(sellable, row.reserved);
+    // Standby/disabled sources sell nothing new; units committed to paid orders always stay.
+    const next = Math.max(selling ? sellable : 0, row.reserved);
     if (reported < row.reserved) shortfalls.push({ variantId: v.id, sku: v.sku, reported, reserved: row.reserved });
     if (next !== row.onHand) {
       await tx.inventoryBalance.update({ where: { id: balance.id }, data: { onHand: next } });
-      const why = paused ? `Paused: supplier count older than ${settings.dropshipMaxStockAgeHours}h` : `Supplier reports ${reported}${item.supplier.stockBufferUnits ? `, buffer ${item.supplier.stockBufferUnits}` : ""}`;
+      const why = !selling ? `Source ${offer.status.toLowerCase()}: not selling` : paused ? `Paused: supplier count older than ${settings.dropshipMaxStockAgeHours}h` : `Supplier reports ${reported}${item.supplier.stockBufferUnits ? `, buffer ${item.supplier.stockBufferUnits}` : ""}`;
       await tx.inventoryMovement.create({ data: { variantId: v.id, warehouseId: balance.warehouseId, type: "SUPPLIER_STOCK", quantity: next - row.onHand, refType: "SupplierCatalogItem", refId: item.id, actorUserId, note: why, createdAt: clock.now() } });
     }
   }
@@ -174,7 +256,7 @@ async function mirrorStock(tx: Tx, catalogItemId: string, actorUserId: string | 
 
 /** Re-applies the mirror for one supplier's items (after its buffer changes). */
 export async function remirrorSupplier(supplierId: string) {
-  const items = await prisma.supplierCatalogItem.findMany({ where: { supplierId, variants: { some: { fulfillmentType: "DROPSHIP" } } }, select: { id: true } });
+  const items = await prisma.supplierCatalogItem.findMany({ where: { supplierId, offers: { some: {} } }, select: { id: true } });
   for (const i of items) await prisma.$transaction((tx) => mirrorStock(tx, i.id, null));
   return items.length;
 }
@@ -186,7 +268,7 @@ export async function remirrorSupplier(supplierId: string) {
 export async function staleDropshipStockAlerts() {
   const settings = await getSettings();
   const items = await prisma.supplierCatalogItem.findMany({
-    where: { variants: { some: { fulfillmentType: "DROPSHIP", active: true } } },
+    where: { offers: { some: { status: "ACTIVE", variant: { fulfillmentType: "DROPSHIP", active: true } } } },
     include: { supplier: { select: { name: true } } },
   });
   if (settings.dropshipMaxStockAgeHours <= 0) {

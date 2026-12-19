@@ -107,7 +107,8 @@ describe("dropship mode", () => {
 
   it("allows one dropship SKU per supplier item, and refuses SKUs that still hold owned stock", async () => {
     const other = await prisma.productVariant.create({ data: { productId: f.product.id, sku: "DS-RING-7-B", title: "dup", wholesaleCostCents: 0 } });
-    await expect(setDropship(f.owner.id, { variantId: other.id, catalogItemId: ds.itemId, warehouseId: f.whA.id })).rejects.toThrow(/already dropshipped/);
+    await expect(setDropship(f.owner.id, { variantId: other.id, catalogItemId: ds.itemId, warehouseId: f.whA.id })).rejects.toThrow(/already selling/);
+    expect(await prisma.supplierOffer.count({ where: { variantId: other.id } })).toBe(0);
     const item2 = await prisma.supplierCatalogItem.create({ data: { supplierId: f.supA.id, supplierSku: "EV-2", name: "x", wholesaleCostCents: 100 } });
     await expect(setDropship(f.owner.id, { variantId: f.variants[0].id, catalogItemId: item2.id, warehouseId: f.whA.id })).rejects.toThrow(/owned stock/);
     await expect(setDropship(f.owner.id, { variantId: other.id, catalogItemId: item2.id, warehouseId: f.whB.id })).rejects.toThrow(/same supplier/);

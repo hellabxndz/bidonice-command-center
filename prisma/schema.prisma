@@ -117,6 +117,10 @@ model AutomationSettings {
   auctionAccountEligibilityConfirmedAt DateTime?
   auctionAccountEligibilityConfirmedById String?
   // Financial estimate parameters (basis points). Replaced by settlement data when available.
+  // Minimum profitable price calculator.
+  minProfitPerOrderCents      Int            @default(300)   // required profit per order, after all costs
+  estLabelCostCents           Int            @default(450)   // typical TikTok Shipping label cost
+  estFixedFeePerOrderCents    Int            @default(0)     // any fixed per-order platform/payment fee
   // Dropship: a SKU stops selling when its supplier stock count is older than this (0 = never).
   dropshipMaxStockAgeHours    Int            @default(24)
   estReferralFeeBps           Int            @default(600)
@@ -325,6 +329,12 @@ model Supplier {
   lastStockSyncOk       Boolean?
   lastStockSyncMessage  String?
   stockSyncFailures     Int       @default(0)
+  // Which connector talks to this supplier ("generic" = portal/webhook/API/file/manual; or e.g. "cjdropshipping").
+  // Adding a supplier never needs code: pick a connector and fill in its settings.
+  connectorKey          String    @default("generic")
+  connectorConfigEnc    String?   // encrypted connector credentials/settings
+  connectorStateEnc     String?   // encrypted connector state (e.g. cached access token)
+  country               String    @default("US")
   fulfillmentFeeCents   Int                       @default(0)
   shippingFeeCents      Int                       @default(0)
   packagingFeeCents     Int                       @default(0)
@@ -345,6 +355,7 @@ model Supplier {
   users                 User[]
   variants              ProductVariant[]
   reimbursements        SupplierReimbursement[]
+  payments              SupplierPayment[]
   packages              Package[]
 }
 
@@ -371,6 +382,7 @@ model Warehouse {
 
   balances            InventoryBalance[]
   dropshipVariants    ProductVariant[]     @relation("DropshipWarehouse")
+  offers              SupplierOffer[]
   packages            Package[]
 }
 
@@ -390,6 +402,7 @@ model SupplierCatalogItem {
   updatedAt             DateTime @updatedAt
 
   variants              ProductVariant[]
+  offers                SupplierOffer[]
 
   @@unique([supplierId, supplierSku])
 }
@@ -444,6 +457,51 @@ enum FulfillmentType {
   DROPSHIP
 }
 
+enum OfferStatus {
+  ACTIVE    // supplier stock is published and sellable for this SKU
+  STANDBY   // linked and price-compared, but not selling (backup supplier)
+  DISABLED
+}
+
+/**
+ * A supplier source for a SKU: supplier catalog item (their SKU, cost, stock) + the warehouse it ships
+ * from. A SKU can have several; switching suppliers is a status change, not a code change. Orders
+ * already reserved keep the source they were routed to.
+ */
+model SupplierOffer {
+  id            String              @id @default(cuid())
+  variantId     String
+  variant       ProductVariant      @relation(fields: [variantId], references: [id], onDelete: Cascade)
+  catalogItemId String
+  catalogItem   SupplierCatalogItem @relation(fields: [catalogItemId], references: [id], onDelete: Cascade)
+  warehouseId   String
+  warehouse     Warehouse           @relation(fields: [warehouseId], references: [id])
+  status        OfferStatus         @default(STANDBY)
+  priority      Int                 @default(100) // lower = preferred
+  note          String?
+  createdAt     DateTime            @default(now())
+  updatedAt     DateTime            @updatedAt
+
+  @@unique([variantId, catalogItemId])
+  @@index([catalogItemId, status])
+  @@index([variantId, status])
+}
+
+/** Money paid to a supplier (to track outstanding supplier payables). */
+model SupplierPayment {
+  id          String   @id @default(cuid())
+  supplierId  String
+  supplier    Supplier @relation(fields: [supplierId], references: [id])
+  amountCents Int
+  paidAt      DateTime
+  reference   String?
+  note        String?
+  createdById String?
+  createdAt   DateTime @default(now())
+
+  @@index([supplierId, paidAt])
+}
+
 model ProductVariant {
   id                     String               @id @default(cuid())
   productId              String
@@ -479,6 +537,7 @@ model ProductVariant {
   updatedAt              DateTime             @updatedAt
 
   balances               InventoryBalance[]
+  offers                 SupplierOffer[]
   movements              InventoryMovement[]
   reservations           InventoryReservation[]
   orderLines             OrderLine[]

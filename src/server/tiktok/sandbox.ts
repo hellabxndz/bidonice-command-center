@@ -167,7 +167,17 @@ class SandboxGateway implements TikTokGateway {
 
   async shipPackage(input: ShipPackageInput): Promise<ShipPackageResult> {
     await this.gate("shipPackage", { rateLimitable: false });
-    const existing = input.tiktokPackageId ? await getRec<SandboxPackage>("package", input.tiktokPackageId) : await this.findPkgByLines(input.lineItemIds);
+    let existing = input.tiktokPackageId ? await getRec<SandboxPackage>("package", input.tiktokPackageId) : await this.findPkgByLines(input.lineItemIds);
+    // Like TikTok's per-line-item package creation: labelling only some items of an unlabelled
+    // package (e.g. items shipping from different suppliers' warehouses) splits them into their own package.
+    if (existing && !existing.labelPurchased) {
+      const wanted = new Set(input.lineItemIds);
+      const isStrictSubset = input.lineItemIds.length < existing.line_item_ids.length && input.lineItemIds.every((id) => existing!.line_item_ids.includes(id));
+      if (isStrictSubset) {
+        await putRec("package", existing.id, { ...existing, line_item_ids: existing.line_item_ids.filter((id) => !wanted.has(id)) });
+        existing = null;
+      }
+    }
     if (existing?.labelPurchased) throw new TikTokBusinessError("SANDBOX: package already has a shipping label", 21001002);
     if (sandboxControl.labelFailureRate > 0 && sandboxControl.rng() < sandboxControl.labelFailureRate) {
       throw new TikTokBusinessError("SANDBOX: shipping service temporarily unavailable for this package", 21002003);
@@ -177,7 +187,7 @@ class SandboxGateway implements TikTokGateway {
     if (timedOut && !ghost) throw new TimeoutError("SANDBOX: label request timed out (not purchased)");
     const services = await this.getEligibleShippingServices(input.orderId, { weightGrams: input.weightGrams });
     const svc = services.find((s) => s.id === input.shippingServiceId) ?? services[0];
-    const pkgId = existing?.id ?? input.tiktokPackageId ?? `SIMPKG${Math.floor(sandboxControl.rng() * 1e12)}`;
+    const pkgId = existing?.id ?? `SIMPKG${Math.floor(sandboxControl.rng() * 1e12)}`;
     const pkg: SandboxPackage = {
       ...(existing ?? { id: pkgId, order_ids: [input.orderId], line_item_ids: input.lineItemIds, shopId: this.shopId, tracking: [] }),
       id: pkgId,

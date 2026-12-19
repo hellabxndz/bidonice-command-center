@@ -17,7 +17,7 @@ function appUrl() {
 export async function buildPayload(assignmentId: string): Promise<FulfillmentPayload> {
   const a = await prisma.fulfillmentAssignment.findUniqueOrThrow({
     where: { id: assignmentId },
-    include: { package: { include: { warehouse: true, lines: { where: { status: "ACTIVE" }, include: { variant: { include: { supplierCatalogItem: true, product: true } } } } } } },
+    include: { package: { include: { warehouse: true, lines: { where: { status: "ACTIVE" }, include: { variant: { include: { supplierCatalogItem: true, product: true, offers: { include: { catalogItem: true } } } } } } } } },
   });
   const pkg = a.package;
   const grouped = new Map<string, FulfillmentPayload["items"][number]>();
@@ -28,7 +28,10 @@ export async function buildPayload(assignmentId: string): Promise<FulfillmentPay
     if (prev) prev.quantity += l.quantity;
     else grouped.set(key, {
       sku: v.sku,
-      supplierSku: supplierSkuForAssignment(v.supplierCatalogItem, a.supplierId),
+      // The SKU this supplier knows the item by: its own source for this SKU, never another supplier's code.
+      supplierSku: v.offers.find((o) => o.catalogItem.supplierId === a.supplierId && o.warehouseId === pkg.warehouseId)?.catalogItem.supplierSku
+        ?? v.offers.find((o) => o.catalogItem.supplierId === a.supplierId)?.catalogItem.supplierSku
+        ?? supplierSkuForAssignment(v.supplierCatalogItem, a.supplierId),
       title: `${v.product.name} — ${v.title}`,
       quantity: l.quantity,
       imageUrl: v.imageUrl ?? v.product.imageUrl,
@@ -68,7 +71,7 @@ export async function dispatchToSupplier(packageId: string) {
     const shop = await prisma.tikTokShop.findUniqueOrThrow({ where: { id: a.package.shopId } });
     if (!shop.isMock) {
       if (a.package.warehouse.supplierId !== s.id || !domesticSourceReady({ ...a.package.warehouse, supplier: s })) throw new PermanentError("Supplier assignment is not at an approved active US warehouse");
-      if (a.package.lines.length === 0 || a.package.lines.some((l) => l.variant?.fulfillmentType !== "OWNED" || l.order.tiktokWarehouseId !== a.package.warehouse.tiktokWarehouseId || l.order.isOnHold || !["READY_TO_FULFILL", "IN_FULFILLMENT"].includes(l.order.internalStatus))) throw new PermanentError("Package includes ineligible inventory, an invalid ship-from assignment, or an order no longer ready to ship");
+      if (a.package.lines.length === 0 || a.package.lines.some((l) => l.order.tiktokWarehouseId !== a.package.warehouse.tiktokWarehouseId || l.order.isOnHold || !["READY_TO_FULFILL", "IN_FULFILLMENT"].includes(l.order.internalStatus))) throw new PermanentError("Package has an invalid ship-from assignment or an order no longer ready to ship");
     }
   }
   const payload = await buildPayload(a.id);

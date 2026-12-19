@@ -5,7 +5,7 @@ import { parseMoneyToCents } from "@/lib/money";
 import { audit } from "@/lib/audit";
 import { PermanentError, RetryableError } from "@/lib/errors";
 import { baseInternalStatus, isFulfillmentEligible } from "./status";
-import { candidateWarehouses, releaseReservation, tryReserve } from "../inventory/reservations";
+import { unitCostAt, candidateWarehouses, releaseReservation, tryReserve } from "../inventory/reservations";
 import { assignLinesToPackages, detachLineFromPackage } from "../fulfillment/consolidation";
 import { gatewayForShop } from "../tiktok/gateway";
 import { notify } from "../notifications/notify";
@@ -192,6 +192,8 @@ async function upsertOrder(tx: Tx, shop: TikTokShop, o: TtsOrder, existing: Exis
         for (const wh of candidates) {
           if (await tryReserve(tx, { orderLineId: line.id, variantId: line.variantId!, warehouseId: wh, quantity: line.quantity })) {
             ok = true;
+            // Cost of the source this line was actually routed to (supplier price for dropship).
+            await tx.orderLine.update({ where: { id: line.id }, data: { unitCostCents: await unitCostAt(tx, line.variantId!, wh) } });
             reservedNow.push(line.id);
             break;
           }
