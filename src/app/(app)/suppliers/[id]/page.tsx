@@ -81,7 +81,7 @@ export default async function SupplierDetail({ params, searchParams }: { params:
 
       {manage ? (() => {
         const fc = loadFeedConfig(s);
-        const feed = fc && fc.type !== "SHOPIFY" ? fc : null;
+        const feed = fc && (fc.type === "CSV_URL" || fc.type === "JSON_URL") ? fc : null;
         const shop = fc && fc.type === "SHOPIFY" ? fc : null;
         return (
           <Card title="Automatic inventory sync (dropship)" className="mt-4" actions={s.stockFeedType ? <form action={syncStockNowAction}><input type="hidden" name="supplierId" value={s.id} /><button className="text-xs underline">Sync now</button></form> : null}>
@@ -95,7 +95,7 @@ export default async function SupplierDetail({ params, searchParams }: { params:
             ) : <p className="mb-3 text-sm text-mute">Not configured — stock is only updated by hand, in the supplier portal, or by the supplier&apos;s webhook.</p>}
             <form action={saveStockFeedAction} className="grid gap-2 sm:grid-cols-4">
               <input type="hidden" name="supplierId" value={s.id} />
-              <Select name="type" label="Source" defaultValue={s.stockFeedType ?? "NONE"} options={[{ value: "NONE", label: "Off" }, { value: "CSV_URL", label: "CSV feed URL / Google Sheet" }, { value: "JSON_URL", label: "JSON feed URL" }, { value: "SHOPIFY", label: "Supplier's Shopify store" }]} />
+              <Select name="type" label="Source" defaultValue={s.stockFeedType ?? "NONE"} options={[{ value: "NONE", label: "Off" }, { value: "CSV_URL", label: "CSV feed URL / Google Sheet" }, { value: "JSON_URL", label: "JSON feed URL" }, { value: "SHOPIFY", label: "Supplier's Shopify store" }, { value: "CONNECTOR", label: "Supplier's connector API (e.g. CJ)" }]} />
               <Input name="intervalMinutes" label="Sync every (minutes)" defaultValue={String(s.stockFeedIntervalMinutes)} />
               <Input name="bufferUnits" label="Safety buffer (units per item)" defaultValue={String(s.stockBufferUnits)} />
               <div />

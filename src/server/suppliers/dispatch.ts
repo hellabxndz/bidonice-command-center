@@ -7,6 +7,14 @@ import { getSettings } from "../automation/settings";
 import { notify } from "../notifications/notify";
 import { adapterFor, type FulfillmentPayload } from "./adapter";
 import { signedLabelUrl } from "./label-links";
+import { connectorContext, connectorFor } from "./connectors";
+import { decryptJson } from "@/lib/crypto";
+import type { TtsRecipient } from "../tiktok/types";
+
+/** Recipient for connectors whose order API requires it. Only reached for suppliers approved for customer data. */
+function recipientOf(enc: string | null): TtsRecipient | null {
+  return decryptJson<TtsRecipient>(enc);
+}
 import { domesticSourceReady, supplierSkuForAssignment } from "../inventory/routing-policy";
 import type { AssignmentStatus, PackageStatus } from "@/generated/prisma/enums";
 
@@ -75,15 +83,21 @@ export async function dispatchToSupplier(packageId: string) {
     }
   }
   const payload = await buildPayload(a.id);
+  // A supplier-specific connector (e.g. CJ) submits the order itself; otherwise the generic adapter
+  // for the integration method (portal / webhook / REST API / file / manual). Demo never calls out.
+  const connector = connectorFor(a.supplier);
+  const useConnector = !simulated && Boolean(connector.submitOrder);
   const adapter = adapterFor(a.method, simulated);
   try {
-    const r = await adapter.send(a.supplier, payload);
+    const r = useConnector
+      ? await connector.submitOrder!(connectorContext(a.supplier), { payload, recipient: recipientOf(a.package.lines[0]?.order.recipientEnc ?? null) })
+      : await adapter.send(a.supplier, payload);
     const s = await getSettings();
     await prisma.$transaction([
       prisma.fulfillmentAssignment.update({ where: { id: a.id }, data: { status: "SENT", sentAt: clock.now(), ackDueAt: new Date(clock.ms() + s.supplierAckTimeoutMinutes * MINUTE), externalRef: r.externalRef ?? a.externalRef, dispatchAttempts: { increment: 1 }, isSimulated: simulated } }),
       prisma.package.updateMany({ where: { id: packageId, status: "LABEL_PURCHASED" }, data: { status: "SUPPLIER_NOTIFIED" } }),
     ]);
-    await audit({ actorType: "SYSTEM", action: "supplier.dispatched", entityType: "FulfillmentAssignment", entityId: a.id, metadata: { supplier: a.supplier.slug, method: a.method, simulated, note: r.note } });
+    await audit({ actorType: "SYSTEM", action: "supplier.dispatched", entityType: "FulfillmentAssignment", entityId: a.id, metadata: { supplier: a.supplier.slug, method: a.method, connector: useConnector ? connector.key : "generic", simulated, note: r.note } });
     if (a.method === "MANUAL" && !simulated) {
       await notify({ type: "supplier.manual_dispatch", severity: "WARNING", title: "Manual fulfillment needed", body: `Forward package ${packageId} to ${a.supplier.name} (no automated integration).`, entityType: "Package", entityId: packageId, dedupeKey: `manual:${a.id}` });
     }
@@ -101,7 +115,11 @@ export async function dispatchToSupplier(packageId: string) {
 export async function cancelSupplierAssignment(packageId: string, reason = "Order cancelled") {
   const a = await prisma.fulfillmentAssignment.findUnique({ where: { packageId }, include: { supplier: true } });
   if (!a || ["CANCELLED", "HANDED_OFF"].includes(a.status)) return;
-  if (a.status !== "PENDING") await adapterFor(a.method, a.isSimulated).cancel(a.supplier, a.id, a.externalRef, reason);
+  if (a.status !== "PENDING") {
+    const connector = connectorFor(a.supplier);
+    if (!a.isSimulated && connector.cancelOrder && a.externalRef) await connector.cancelOrder(connectorContext(a.supplier), a.externalRef);
+    else await adapterFor(a.method, a.isSimulated).cancel(a.supplier, a.id, a.externalRef, reason);
+  }
   await prisma.fulfillmentAssignment.update({ where: { id: a.id }, data: { status: "CANCELLED", rejectionReason: reason } });
   await audit({ action: "supplier.assignment_cancelled", entityType: "FulfillmentAssignment", entityId: a.id, metadata: { reason } });
 }

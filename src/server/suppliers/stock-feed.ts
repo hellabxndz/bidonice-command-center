@@ -6,6 +6,7 @@ import { PermanentError, RetryableError } from "@/lib/errors";
 import { notify } from "../notifications/notify";
 import { enqueue } from "../jobs/queue";
 import { applyStockCounts } from "../inventory/dropship";
+import { connectorContext, connectorFor } from "./connectors";
 
 /**
  * Automatic supplier inventory sync (dropship). BidOnIce *pulls* the supplier's stock on a
@@ -20,6 +21,7 @@ import { applyStockCounts } from "../inventory/dropship";
  */
 
 export type FeedConfig =
+  | { type: "CONNECTOR" } // the supplier's connector reports stock (e.g. CJ's stock API)
   | { type: "CSV_URL" | "JSON_URL"; url: string; authHeader?: string; authValue?: string; skuField: string; qtyField: string; itemsPath?: string }
   | { type: "SHOPIFY"; shopDomain: string; accessToken?: string; clientId?: string; clientSecret?: string; apiVersion?: string };
 
@@ -45,6 +47,7 @@ export function assertPublicHttps(raw: string): URL {
 }
 
 export function validateFeedConfig(c: FeedConfig): FeedConfig {
+  if (c.type === "CONNECTOR") return c;
   if (c.type === "SHOPIFY") {
     const shop = c.shopDomain.trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
     if (!/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(shop)) throw new PermanentError("Shopify store must be the store's xxxxx.myshopify.com domain");
@@ -232,6 +235,7 @@ export async function countsFromShopify(c: Extract<FeedConfig, { type: "SHOPIFY"
 }
 
 export async function fetchFeedCounts(c: FeedConfig): Promise<Parsed> {
+  if (c.type === "CONNECTOR") throw new PermanentError("Connector stock is fetched by syncSupplierStockFeed");
   if (c.type === "SHOPIFY") return countsFromShopify(c);
   const text = await fetchText(c.url, c.authHeader && c.authValue ? { [c.authHeader]: c.authValue } : {});
   return c.type === "CSV_URL" ? countsFromCsv(text, c.skuField, c.qtyField) : countsFromJson(text, c.skuField, c.qtyField, c.itemsPath);
@@ -245,6 +249,17 @@ export async function syncSupplierStockFeed(supplierId: string) {
   const config = loadFeedConfig(supplier);
   if (!config || !supplier.stockFeedType) return { ok: false, message: "No inventory sync configured" };
   try {
+    if (config.type === "CONNECTOR") {
+      // Pull-per-SKU APIs have rate/points limits: refresh the SKUs we sell, oldest counts first.
+      const connector = connectorFor(supplier);
+      if (!connector.fetchInventory) throw new PermanentError(`${connector.label} cannot report inventory`);
+      const items = await prisma.supplierCatalogItem.findMany({ where: { supplierId, offers: { some: { status: "ACTIVE" } } }, orderBy: [{ stockUpdatedAt: { sort: "asc", nulls: "first" } }], take: 40, select: { supplierSku: true } });
+      const counts = await connector.fetchInventory(connectorContext(supplier), items.map((i) => i.supplierSku));
+      const r = await applyStockCounts(supplierId, counts, { via: "FEED", missingAsZero: false });
+      const message = `${connector.label}: refreshed ${counts.size} of ${items.length} SKU(s), ${r.changed} changed.`;
+      await prisma.supplier.update({ where: { id: supplierId }, data: { lastStockSyncAt: clock.now(), lastStockSyncOk: true, lastStockSyncMessage: message, stockSyncFailures: 0 } });
+      return { ok: true, message, ...r };
+    }
     const parsed = await fetchFeedCounts(config);
     if (parsed.counts.size === 0) throw new PermanentError(`Feed had ${parsed.rows} row(s) but no usable SKU/quantity pairs`);
     // A full feed is authoritative: dropship items it no longer lists go to 0.

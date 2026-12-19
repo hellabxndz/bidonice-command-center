@@ -79,6 +79,9 @@ export default async function SettingsPage({ searchParams }: { searchParams: Pro
             <Input name="estReferralFeeBps" label="Est. TikTok referral fee (bps)" defaultValue={String(s.estReferralFeeBps)} disabled={!owner} />
             <Input name="estTransactionFeeBps" label="Est. transaction fee (bps)" defaultValue={String(s.estTransactionFeeBps)} disabled={!owner} />
             <Input name="lowMarginThresholdBps" label="Low-margin warning (bps)" defaultValue={String(s.lowMarginThresholdBps)} disabled={!owner} />
+            <Input name="minProfitPerOrder" label="Minimum profit per order $ (pricing)" defaultValue={d(s.minProfitPerOrderCents)} disabled={!owner} />
+            <Input name="estLabelCost" label="Typical TikTok label cost $ (pricing)" defaultValue={d(s.estLabelCostCents)} disabled={!owner} />
+            <Input name="estFixedFeePerOrder" label="Fixed fee per order $ (pricing, if any)" defaultValue={d(s.estFixedFeePerOrderCents)} disabled={!owner} />
             <Input name="dropshipMaxStockAgeHours" label="Dropship: stop selling if supplier stock older than (hours, 0 = never)" defaultValue={String(s.dropshipMaxStockAgeHours)} disabled={!owner} />
             <Input name="piiRetentionDays" label="Customer address retention (days after delivery)" defaultValue={String(s.piiRetentionDays)} disabled={!owner} />
             <Input name="labelRetentionDays" label="Label file retention (days)" defaultValue={String(s.labelRetentionDays)} disabled={!owner} />

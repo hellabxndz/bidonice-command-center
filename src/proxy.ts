@@ -4,7 +4,7 @@ import { NextResponse, type NextRequest } from "next/server";
  * Coarse gate only: bounces requests without a session cookie to /login. Real authorization
  * (session validity, role, supplier scoping) happens server-side in every page and action.
  */
-const PUBLIC = [/^\/login/, /^\/forbidden/, /^\/api\/webhooks\//, /^\/api\/cron\//, /^\/api\/health/, /^\/api\/tiktok\/oauth\/callback/, /^\/api\/labels\/signed\//, /^\/api\/suppliers\/[^/]+\/webhook/, /^\/_next\//, /^\/favicon/];
+const PUBLIC = [/^\/login/, /^\/forbidden/, /^\/api\/webhooks\//, /^\/api\/cron\//, /^\/api\/health/, /^\/api\/tiktok\/oauth\/callback/, /^\/api\/labels\/signed\//, /^\/api\/suppliers\/[^/]+\/webhook/, /^\/api\/suppliers\/[^/]+\/connector-webhook/, /^\/_next\//, /^\/favicon/];
 
 export function proxy(req: NextRequest) {
   const { pathname } = req.nextUrl;

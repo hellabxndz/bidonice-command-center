@@ -7,6 +7,7 @@ import { encrypt, encryptJson, randomToken } from "@/lib/crypto";
 import { formAction, zBool, zCents, zId, zInt } from "@/lib/actions";
 import { hashPassword } from "@/lib/auth/password";
 import { remirrorSupplier, updateSupplierStock } from "@/server/inventory/dropship";
+import { enqueue } from "@/server/jobs/queue";
 import { loadFeedConfig, saveFeedConfig, syncSupplierStockFeed, type FeedConfig } from "@/server/suppliers/stock-feed";
 
 export const createSupplier = formAction("suppliers.manage", z.object({ name: z.string().min(2).max(120), contactName: z.string().max(120).optional(), email: z.string().email().optional().or(z.literal("")), phone: z.string().max(40).optional(), website: z.string().max(200).optional() }), async (i, user) => {
@@ -75,6 +76,8 @@ export const addCatalogItem = formAction("suppliers.manage", z.object({ supplier
   });
   // A dropship SKU's cost follows the supplier's current wholesale price (new orders only; past order costs are snapshots).
   await prisma.productVariant.updateMany({ where: { supplierCatalogItemId: item.id, fulfillmentType: "DROPSHIP" }, data: { wholesaleCostCents: i.wholesale } });
+  const affected = await prisma.supplierOffer.findMany({ where: { catalogItemId: item.id }, select: { variantId: true } });
+  if (affected.length) await enqueue("pricing.check", { variantIds: affected.map((a) => a.variantId) });
   if (i.reportedStock) await updateSupplierStock({ catalogItemId: item.id, quantity: Number(i.reportedStock), actorUserId: user.id, via: "STAFF" });
   await audit({ actorUserId: user.id, action: "supplier.catalog_item", entityType: "Supplier", entityId: i.supplierId, metadata: { supplierSku: i.supplierSku } });
   return "Catalog item saved.";
@@ -100,7 +103,7 @@ export const addPortalUser = formAction("employees.manage", z.object({ supplierI
 // ── Automatic inventory sync (dropship) ──
 export const saveStockFeedAction = formAction("suppliers.manage", z.object({
   supplierId: zId,
-  type: z.enum(["NONE", "CSV_URL", "JSON_URL", "SHOPIFY"]),
+  type: z.enum(["NONE", "CSV_URL", "JSON_URL", "SHOPIFY", "CONNECTOR"]),
   url: z.string().max(2000).optional(), skuField: z.string().max(100).optional(), qtyField: z.string().max(100).optional(), itemsPath: z.string().max(100).optional(),
   authHeader: z.string().max(60).optional(), authValue: z.string().max(2000).optional(),
   shopDomain: z.string().max(200).optional(), clientId: z.string().max(200).optional(), clientSecret: z.string().max(500).optional(), accessToken: z.string().max(500).optional(), apiVersion: z.string().max(10).optional(),
@@ -111,8 +114,10 @@ export const saveStockFeedAction = formAction("suppliers.manage", z.object({
   let config: FeedConfig | null = null;
   // Secrets left blank keep their saved values (they are never sent back to the browser).
   if (i.type === "CSV_URL" || i.type === "JSON_URL") {
-    const p = prev && prev.type !== "SHOPIFY" ? prev : null;
+    const p = prev && (prev.type === "CSV_URL" || prev.type === "JSON_URL") ? prev : null;
     config = { type: i.type, url: i.url?.trim() || p?.url || "", skuField: i.skuField || "sku", qtyField: i.qtyField || "quantity", itemsPath: i.itemsPath, authHeader: i.authHeader || undefined, authValue: i.authValue || (i.authHeader && p?.authHeader === i.authHeader ? p.authValue : undefined) };
+  } else if (i.type === "CONNECTOR") {
+    config = { type: "CONNECTOR" };
   } else if (i.type === "SHOPIFY") {
     const p = prev && prev.type === "SHOPIFY" ? prev : null;
     config = { type: "SHOPIFY", shopDomain: i.shopDomain || p?.shopDomain || "", clientId: i.clientId || p?.clientId, clientSecret: i.clientSecret || p?.clientSecret, accessToken: i.accessToken || p?.accessToken, apiVersion: i.apiVersion || undefined };

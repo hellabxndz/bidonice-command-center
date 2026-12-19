@@ -16,6 +16,8 @@ import { sendAlertEmail } from "../notifications/email";
 import { runRetention } from "../maintenance/retention";
 import { staleDropshipStockAlerts } from "../inventory/dropship";
 import { enqueueDueStockFeeds, syncSupplierStockFeed } from "../suppliers/stock-feed";
+import { profitabilityAlerts } from "../finance/profitability";
+import { pollConnectorOrders, syncConnectorCosts } from "../suppliers/connector-sync";
 
 export type JobContext = { jobId: string; attempt: number; now: Date };
 export type JobHandler = (payload: Record<string, unknown>, ctx: JobContext) => Promise<unknown>;
@@ -57,5 +59,8 @@ export const handlers: Record<string, JobHandler> = {
   "maintenance.retention": () => runRetention(),
   "dropship.stale": () => staleDropshipStockAlerts(),
   "supplier.stock.due": () => enqueueDueStockFeeds(),
+  "supplier.connector.poll": () => pollConnectorOrders(),
+  "supplier.connector.costs": () => syncConnectorCosts(),
+  "pricing.check": (p) => profitabilityAlerts(Array.isArray(p.variantIds) ? (p.variantIds as string[]) : undefined),
   "supplier.stock.sync": (p) => syncSupplierStockFeed(str(p, "supplierId")),
 };

@@ -23,6 +23,7 @@ export const saveLimitsAction = formAction("automation.manage", z.object({
   consolidationEnabled: zBool, finalizeAfterLiveMinutes: zInt.pipe(z.number().min(0).max(1440)), shipDeadlineSafetyHours: zInt.pipe(z.number().min(1).max(96)), supplierAckTimeoutMinutes: zInt.pipe(z.number().min(15).max(2880)),
   estReferralFeeBps: zInt.pipe(z.number().min(0).max(5000)), estTransactionFeeBps: zInt.pipe(z.number().min(0).max(5000)), lowMarginThresholdBps: zInt.pipe(z.number().min(0).max(10000)),
   dropshipMaxStockAgeHours: zInt.pipe(z.number().min(0).max(720)),
+  minProfitPerOrder: zCents, estLabelCost: zCents, estFixedFeePerOrder: zCents,
   piiRetentionDays: zInt.pipe(z.number().min(7).max(3650)), labelRetentionDays: zInt.pipe(z.number().min(7).max(3650)), webhookRetentionDays: zInt.pipe(z.number().min(1).max(3650)),
 }), async (i, user) => {
   const data = {
@@ -30,6 +31,7 @@ export const saveLimitsAction = formAction("automation.manage", z.object({
     consolidationEnabled: i.consolidationEnabled, finalizeAfterLiveMinutes: i.finalizeAfterLiveMinutes, shipDeadlineSafetyHours: i.shipDeadlineSafetyHours, supplierAckTimeoutMinutes: i.supplierAckTimeoutMinutes,
     estReferralFeeBps: i.estReferralFeeBps, estTransactionFeeBps: i.estTransactionFeeBps, lowMarginThresholdBps: i.lowMarginThresholdBps,
     dropshipMaxStockAgeHours: i.dropshipMaxStockAgeHours,
+    minProfitPerOrderCents: i.minProfitPerOrder, estLabelCostCents: i.estLabelCost, estFixedFeePerOrderCents: i.estFixedFeePerOrder,
     piiRetentionDays: i.piiRetentionDays, labelRetentionDays: i.labelRetentionDays, webhookRetentionDays: i.webhookRetentionDays,
   };
   const before = await prisma.automationSettings.findUniqueOrThrow({ where: { id: "singleton" } });
