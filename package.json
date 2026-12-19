@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=20.9"
+    "node": "22.x"
   },
   "scripts": {
     "dev": "next dev",
@@ -50,5 +50,10 @@
     "tsx": "^4.23.16",
     "typescript": "5.9",
     "vitest": "^5.1.2"
+  },
+  "allowScripts": {
+    "@prisma/engines": true,
+    "prisma": true,
+    "esbuild": true
   }
 }
