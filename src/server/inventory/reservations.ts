@@ -1,5 +1,7 @@
 import type { Tx } from "@/lib/db";
 import { clock } from "@/lib/clock";
+import { getSettings } from "../automation/settings";
+import { sourceSellableQuantity } from "./routing-policy";
 
 /**
  * Owned-inventory operations. All run inside the caller's transaction. Reservation is a single
@@ -7,33 +9,43 @@ import { clock } from "@/lib/clock";
  * the database CHECK constraints are a second line of defence.
  */
 export async function tryReserve(tx: Tx, args: { orderLineId: string; variantId: string; warehouseId: string; quantity: number }): Promise<boolean> {
+  // A previous all-or-nothing reservation may have been rolled back. Reuse the RELEASED
+  // record rather than skipping it forever or creating a duplicate unique orderLineId.
+  const previous = await tx.inventoryReservation.findUnique({ where: { orderLineId: args.orderLineId } });
+  if (previous && previous.status !== "RELEASED") return false;
   const n = await tx.$executeRaw`
     UPDATE "InventoryBalance" SET "reserved" = "reserved" + ${args.quantity}, "updatedAt" = ${clock.now()}
     WHERE "variantId" = ${args.variantId} AND "warehouseId" = ${args.warehouseId} AND "onHand" - "reserved" >= ${args.quantity}`;
   if (n !== 1) return false;
-  await tx.inventoryReservation.create({ data: { orderLineId: args.orderLineId, variantId: args.variantId, warehouseId: args.warehouseId, quantity: args.quantity } });
+  if (previous) {
+    await tx.inventoryReservation.update({ where: { id: previous.id, status: "RELEASED" }, data: { variantId: args.variantId, warehouseId: args.warehouseId, quantity: args.quantity, status: "ACTIVE" } });
+  } else {
+    await tx.inventoryReservation.create({ data: { orderLineId: args.orderLineId, variantId: args.variantId, warehouseId: args.warehouseId, quantity: args.quantity } });
+  }
   await tx.inventoryMovement.create({ data: { variantId: args.variantId, warehouseId: args.warehouseId, type: "RESERVED", quantity: args.quantity, refType: "OrderLine", refId: args.orderLineId, createdAt: clock.now() } });
   return true;
 }
 
 /** Candidate warehouses with enough available stock, best first. */
-export async function candidateWarehouses(tx: Tx, variantId: string, quantity: number, opts: { requiredWarehouseId?: string | null; preferredSupplierId?: string | null }) {
-  const variant = await tx.productVariant.findUnique({ where: { id: variantId }, select: { fulfillmentType: true, dropshipWarehouseId: true } });
+export async function candidateWarehouses(tx: Tx, variantId: string, quantity: number, opts: { requiredWarehouseId?: string | null; preferredSupplierId?: string | null; live?: boolean }) {
+  const variant = await tx.productVariant.findUnique({ where: { id: variantId }, include: { product: true, supplierCatalogItem: true } });
+  if (!variant || variant.product.status !== "ACTIVE" || !variant.active || (opts.live && !opts.requiredWarehouseId)) return [];
+  const settings = await getSettings(tx);
   // DROPSHIP: only the supplier's linked warehouse sells this SKU (its balance mirrors supplier stock).
   const dropshipOnly = variant?.fulfillmentType === "DROPSHIP" ? (variant.dropshipWarehouseId ?? "__none__") : null;
   if (dropshipOnly && opts.requiredWarehouseId && opts.requiredWarehouseId !== dropshipOnly) return [];
   const balances = await tx.inventoryBalance.findMany({
     where: { variantId, warehouse: { active: true }, ...(dropshipOnly ? { warehouseId: dropshipOnly } : opts.requiredWarehouseId ? { warehouseId: opts.requiredWarehouseId } : {}) },
-    include: { warehouse: true },
+    include: { warehouse: { include: { supplier: true } } },
   });
   return balances
-    .filter((b) => b.onHand - b.reserved >= quantity)
+    .filter((b) => sourceSellableQuantity(variant, b, { live: Boolean(opts.live), maxStockAgeHours: settings.dropshipMaxStockAgeHours, now: clock.ms() }) >= quantity)
     .sort((a, b) => {
       const pa = a.warehouse.supplierId === opts.preferredSupplierId ? 0 : 1;
       const pb = b.warehouse.supplierId === opts.preferredSupplierId ? 0 : 1;
       if (pa !== pb) return pa - pb;
       if (a.warehouse.isApprovedShipFrom !== b.warehouse.isApprovedShipFrom) return a.warehouse.isApprovedShipFrom ? -1 : 1;
-      return b.onHand - b.reserved - (a.onHand - a.reserved);
+      return b.onHand - b.reserved - (a.onHand - a.reserved) || a.warehouseId.localeCompare(b.warehouseId);
     })
     .map((b) => b.warehouseId);
 }

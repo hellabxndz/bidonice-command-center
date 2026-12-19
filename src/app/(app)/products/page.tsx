@@ -54,7 +54,7 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
                       <Td className="num">{formatCents(v.minSellPriceCents)}</Td>
                       {showCosts ? <Td className="num">{formatCents(landed)}</Td> : null}
                       <Td className={`num ${m !== null && m < settings.lowMarginThresholdBps ? "text-warn" : ""}`}>{formatBps(m)}<span className="block text-[10px] text-mute">before shipping & supplier fees</span></Td>
-                      <Td>{v.fulfillmentType === "DROPSHIP" ? <><Badge tone="info">Dropship</Badge><div className="mt-1 text-[11px] text-mute">{v.supplierCatalogItem?.supplierSku} · {v.dropshipWarehouse ? `${v.dropshipWarehouse.city}, ${v.dropshipWarehouse.state}` : "no warehouse"}</div></> : <Badge tone="mute">Owned</Badge>}</Td>
+                      <Td>{v.fulfillmentType === "DROPSHIP" ? <><Badge tone="info">Supplier stock · Demo</Badge><div className="mt-1 text-[11px] text-mute">{v.supplierCatalogItem?.supplierSku} · {v.dropshipWarehouse ? `${v.dropshipWarehouse.city}, ${v.dropshipWarehouse.state}` : "no warehouse"}</div></> : <Badge tone="mute">Owned</Badge>}</Td>
                       <Td className={avail <= v.lowStockThreshold ? "text-warn" : ""}>{avail}{v.fulfillmentType === "DROPSHIP" ? <span className="block text-[10px] text-mute">supplier stock</span> : null}</Td>
                       <Td>
                         {manage ? (
@@ -89,15 +89,15 @@ export default async function ProductsPage({ searchParams }: { searchParams: Pro
               {canDropship && p.variants.length ? (
                 <details className="mt-3">
                   <summary className="text-xs text-silver-2 underline">Owned or dropship</summary>
-                  <p className="mt-2 text-xs text-silver-2">Dropship SKUs sell from a supplier&apos;s reported stock and ship from that supplier&apos;s warehouse. Only do this with a written agreement from the supplier; the supplier must ship within TikTok&apos;s handling time in plain, unbranded packaging.</p>
+                  <p className="mt-2 text-xs text-silver-2">Supplier-reported stock is for catalog planning and simulation only. Real US TikTok orders require BidOnIce-owned inventory at an approved US warehouse, with a signed supplier fulfillment agreement. Use Owned for live sales; suppliers can still pack and ship directly to customers.</p>
                   <div className="mt-2 space-y-2">
                     {p.variants.map((v) => (
                       <div key={v.id} className="flex flex-wrap items-end gap-2 text-sm">
                         <span className="w-40 font-mono text-xs">{v.sku}</span>
                         <form action={setDropshipAction} className="flex flex-wrap items-end gap-2">
                           <input type="hidden" name="variantId" value={v.id} />
-                          <Select name="link" label="Sell from supplier item" defaultValue="" options={[{ value: "", label: dropshipOptions.length ? "— choose supplier item & warehouse —" : "— add catalog items on a supplier page first —" }, ...dropshipOptions.filter((o) => o.takenBy.every((id) => id === v.id)).map((o) => ({ value: o.value, label: o.label }))]} />
-                          <Button variant="ghost">{v.fulfillmentType === "DROPSHIP" ? "Relink" : "Make dropship"}</Button>
+                          <Select name="link" label="Link supplier item for demo" defaultValue="" options={[{ value: "", label: dropshipOptions.length ? "— choose supplier item & warehouse —" : "— add catalog items on a supplier page first —" }, ...dropshipOptions.filter((o) => o.takenBy.every((id) => id === v.id)).map((o) => ({ value: o.value, label: o.label }))]} />
+                          <Button variant="ghost">{v.fulfillmentType === "DROPSHIP" ? "Relink" : "Simulate dropship"}</Button>
                         </form>
                         {v.fulfillmentType === "DROPSHIP" ? (
                           <form action={setOwnedAction}><input type="hidden" name="variantId" value={v.id} /><Button variant="ghost">Switch to owned</Button></form>

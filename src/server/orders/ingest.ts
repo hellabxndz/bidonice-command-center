@@ -47,7 +47,7 @@ export async function applyOrderSnapshot(shop: TikTokShop, o: TtsOrder): Promise
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`order:${o.id}`}))`;
       const existing = await tx.order.findUnique({ where: { tiktokOrderId: o.id }, include: { lines: { include: { reservation: true, package: true } } } });
       if (existing && o.update_time < existing.tiktokUpdateTime) return { outcome: "stale" as const, orderId: existing.id, internalStatus: existing.internalStatus, events: [] as PostCommit[] };
-      if (existing && o.update_time === existing.tiktokUpdateTime && o.status === existing.tiktokStatus && Boolean(o.is_on_hold_order) === existing.isOnHold) {
+      if (existing && existing.internalStatus !== "NEEDS_ATTENTION" && o.update_time === existing.tiktokUpdateTime && o.status === existing.tiktokStatus && Boolean(o.is_on_hold_order) === existing.isOnHold) {
         return { outcome: "unchanged" as const, orderId: existing.id, internalStatus: existing.internalStatus, events: [] as PostCommit[] };
       }
       return upsertOrder(tx, shop, o, existing);
@@ -115,23 +115,25 @@ async function upsertOrder(tx: Tx, shop: TikTokShop, o: TtsOrder, existing: Exis
   // ── Lines ──
   const unmapped: string[] = [];
   for (const li of o.line_items) {
-    const variant = await tx.productVariant.findFirst({
-      where: { OR: [...(li.sku_id ? [{ tiktokSkuId: li.sku_id }] : []), ...(li.seller_sku ? [{ sku: li.seller_sku }] : [])] },
-    });
-    if (!variant) unmapped.push(li.seller_sku ?? li.sku_id ?? li.id);
+    const byTikTokId = li.sku_id ? await tx.productVariant.findUnique({ where: { tiktokSkuId: li.sku_id } }) : null;
+    const bySellerSku = li.seller_sku ? await tx.productVariant.findUnique({ where: { sku: li.seller_sku } }) : null;
+    const prev = existing?.lines.find((l) => l.tiktokLineItemId === li.id);
+    const conflicting = Boolean(byTikTokId && bySellerSku && byTikTokId.id !== bySellerSku.id);
+    const variant = conflicting ? null : (byTikTokId ?? bySellerSku);
+    const changedReservedSku = Boolean(prev?.reservation && prev.reservation.status !== "RELEASED" && variant?.id !== prev.variantId);
+    if (!variant || changedReservedSku) unmapped.push(li.seller_sku ?? li.sku_id ?? li.id);
     const cancelled = o.status === "CANCELLED" || li.display_status === "CANCELLED";
     const lineData = {
       tiktokSkuId: li.sku_id ?? null,
       tiktokPackageId: li.package_id ?? null,
       sku: li.seller_sku ?? null,
-      variantId: variant?.id ?? null,
+      variantId: changedReservedSku ? prev!.variantId : variant?.id ?? null,
       productName: li.product_name.slice(0, 300),
       originalPriceCents: parseMoneyToCents(li.original_price),
       salePriceCents: parseMoneyToCents(li.sale_price),
       sellerDiscountCents: parseMoneyToCents(li.seller_discount),
       platformDiscountCents: parseMoneyToCents(li.platform_discount),
     };
-    const prev = existing?.lines.find((l) => l.tiktokLineItemId === li.id);
     if (!prev) {
       await tx.orderLine.create({
         data: { ...lineData, orderId: order.id, tiktokLineItemId: li.id, quantity: 1, unitCostCents: variant ? variant.wholesaleCostCents + variant.importCostCents : 0, status: cancelled ? "CANCELLED" : "ACTIVE" },
@@ -172,13 +174,20 @@ async function upsertOrder(tx: Tx, shop: TikTokShop, o: TtsOrder, existing: Exis
       internal = "NEEDS_ATTENTION";
       attention = `Unmapped SKU(s): ${unmapped.join(", ")}. Map them in Products before fulfillment.`;
     } else {
-      // Reserve owned inventory for every active line that has no reservation yet.
+      // An explicit TikTok ship-from assignment is binding: never fall back to a random warehouse.
+      // Real orders also require a warehouse belonging to the connected shop.
       const requiredWarehouse = o.warehouse_id ? await tx.warehouse.findUnique({ where: { tiktokWarehouseId: o.warehouse_id } }) : null;
-      const savepointNeeded = lines.filter((l) => l.status === "ACTIVE" && !l.reservation);
+      const shopWarehouse = !shop.isMock && o.warehouse_id
+        ? await tx.tikTokWarehouse.findFirst({ where: { id: o.warehouse_id, shopId: shop.id } })
+        : null;
+      const unmappedWarehouse = Boolean(o.warehouse_id && !requiredWarehouse)
+        || (!shop.isMock && (!requiredWarehouse || !shopWarehouse));
+      const savepointNeeded = lines.filter((l) => l.status === "ACTIVE" && (!l.reservation || l.reservation.status === "RELEASED"));
       const reservedNow: string[] = [];
-      let failed: string | null = null;
+      let failed: string | null = unmappedWarehouse ? "TikTok warehouse unavailable or not mapped to this shop" : null;
       for (const line of savepointNeeded) {
-        const candidates = await candidateWarehouses(tx, line.variantId!, line.quantity, { requiredWarehouseId: requiredWarehouse?.id, preferredSupplierId: line.variant?.defaultSupplierId });
+        if (failed) break;
+        const candidates = await candidateWarehouses(tx, line.variantId!, line.quantity, { requiredWarehouseId: requiredWarehouse?.id, preferredSupplierId: line.variant?.defaultSupplierId, live: !shop.isMock });
         let ok = false;
         for (const wh of candidates) {
           if (await tryReserve(tx, { orderLineId: line.id, variantId: line.variantId!, warehouseId: wh, quantity: line.quantity })) {
@@ -257,11 +266,11 @@ export async function reconcileRecentOrders(shopDbId: string, lookbackSeconds = 
   do {
     const page = await gw.searchOrders({ updateTimeGe: from, updateTimeLt: to, pageToken });
     const ids = page.orders.map((x) => x.id);
-    const known = await prisma.order.findMany({ where: { tiktokOrderId: { in: ids } }, select: { tiktokOrderId: true, tiktokUpdateTime: true } });
-    const knownMap = new Map(known.map((k) => [k.tiktokOrderId, k.tiktokUpdateTime]));
+    const known = await prisma.order.findMany({ where: { tiktokOrderId: { in: ids } }, select: { tiktokOrderId: true, tiktokUpdateTime: true, internalStatus: true } });
+    const knownMap = new Map(known.map((k) => [k.tiktokOrderId, k]));
     for (const ord of page.orders) {
-      const kt = knownMap.get(ord.id);
-      if (kt === undefined || kt < ord.update_time) {
+      const current = knownMap.get(ord.id);
+      if (!current || current.tiktokUpdateTime < ord.update_time || current.internalStatus === "NEEDS_ATTENTION") {
         // Search results already contain the full order; apply directly (still idempotent).
         await applyOrderSnapshot(shop, ord);
         queued++;

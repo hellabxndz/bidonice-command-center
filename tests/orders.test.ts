@@ -144,3 +144,56 @@ describe("order intake", () => {
     expect((await prisma.order.findFirstOrThrow()).internalStatus).toBe("NEEDS_ATTENTION");
   });
 });
+
+describe("multi-supplier routing safeguards", () => {
+  const items = [
+    { lineItemId: "MS1", skuId: "TTS-1", sellerSku: "TB-3MM-7-SLV", productName: "Bracelet", priceCents: 1200 },
+    { lineItemId: "MS2", skuId: "TTS-3", sellerSku: "CC-5MM-20-GLD", productName: "Chain", priceCents: 3500 },
+  ];
+
+  it("routes separate lines to their actual supplier warehouses in sandbox", async () => {
+    await prisma.inventoryBalance.update({ where: { variantId_warehouseId: { variantId: f.variants[2].id, warehouseId: f.whA.id } }, data: { onHand: 0 } });
+    await prisma.inventoryBalance.create({ data: { variantId: f.variants[2].id, warehouseId: f.whB.id, onHand: 5 } });
+    const o = await placeOrder(f, { items });
+    await drain();
+    const order = await prisma.order.findUniqueOrThrow({ where: { tiktokOrderId: o.id } });
+    expect(order.internalStatus).toBe("READY_TO_FULFILL");
+    const packages = await prisma.package.findMany({ include: { lines: true } });
+    expect(packages).toHaveLength(2);
+    expect(packages.find(p => p.supplierId === f.supA.id)).toMatchObject({ warehouseId: f.whA.id, lines: [{ tiktokLineItemId: "MS1" }] });
+    expect(packages.find(p => p.supplierId === f.supB.id)).toMatchObject({ warehouseId: f.whB.id, lines: [{ tiktokLineItemId: "MS2" }] });
+  });
+
+  it("does not silently substitute an unmapped explicit warehouse", async () => {
+    const o = await placeOrder(f, { warehouseId: "UNKNOWN" });
+    await drain();
+    const order = await prisma.order.findUniqueOrThrow({ where: { tiktokOrderId: o.id } });
+    expect(order.internalStatus).toBe("NEEDS_ATTENTION");
+    expect(order.needsAttentionReason).toContain("warehouse");
+    expect(await prisma.inventoryReservation.count()).toBe(0);
+    expect(await prisma.package.count()).toBe(0);
+  });
+
+  it("retries a rolled-back order after restocking without duplicating reservations", async () => {
+    const key = { variantId: f.variants[2].id, warehouseId: f.whA.id };
+    await prisma.inventoryBalance.update({ where: { variantId_warehouseId: key }, data: { onHand: 0 } });
+    const o = await placeOrder(f, { items });
+    await drain();
+    expect((await prisma.order.findUniqueOrThrow({ where: { tiktokOrderId: o.id } })).internalStatus).toBe("NEEDS_ATTENTION");
+    expect((await balance(f.variants[0].id, f.whA.id)).reserved).toBe(0);
+    await prisma.inventoryBalance.update({ where: { variantId_warehouseId: key }, data: { onHand: 5 } });
+    expect((await applyOrderSnapshot(f.shop, o)).internalStatus).toBe("READY_TO_FULFILL");
+    await applyOrderSnapshot(f.shop, o);
+    expect(await prisma.inventoryReservation.count({ where: { status: "ACTIVE" } })).toBe(2);
+    expect(await prisma.inventoryReservation.count()).toBe(2);
+    expect((await balance(f.variants[0].id, f.whA.id)).reserved).toBe(1);
+    expect((await balance(f.variants[2].id, f.whA.id)).reserved).toBe(1);
+  });
+
+  it("stops orders with conflicting TikTok and seller SKU mappings", async () => {
+    const o = await placeOrder(f, { items: [{ ...items[0], sellerSku: f.variants[2].sku }] });
+    await drain();
+    expect((await prisma.order.findUniqueOrThrow({ where: { tiktokOrderId: o.id } })).internalStatus).toBe("NEEDS_ATTENTION");
+    expect(await prisma.inventoryReservation.count()).toBe(0);
+  });
+});

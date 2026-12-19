@@ -4,6 +4,8 @@ import { audit } from "@/lib/audit";
 import { parseMoneyToCents } from "@/lib/money";
 import { authorizeExternalAction } from "../automation/guard";
 import { actionGateway, gatewayForShop } from "./gateway";
+import { getSettings } from "../automation/settings";
+import { sourceSellableQuantity } from "../inventory/routing-policy";
 
 /**
  * Product/SKU sync: TikTok listings are linked to BidOnIce products by TikTok id or seller SKU.
@@ -19,7 +21,9 @@ export async function syncProducts(shopDbId: string) {
     const page = await gw.searchProducts({ pageToken });
     for (const p of page.products) {
       for (const s of p.skus) {
-        const variant = await prisma.productVariant.findFirst({ where: { OR: [{ tiktokSkuId: s.id }, ...(s.seller_sku ? [{ sku: s.seller_sku }] : [])] } });
+        const byId = await prisma.productVariant.findUnique({ where: { tiktokSkuId: s.id } });
+        const bySku = s.seller_sku ? await prisma.productVariant.findUnique({ where: { sku: s.seller_sku } }) : null;
+        const variant = byId && bySku && byId.id !== bySku.id ? null : (byId ?? bySku);
         if (!variant) {
           unmatched++;
           continue;
@@ -50,19 +54,24 @@ export async function syncWarehouses(shopDbId: string) {
 }
 
 /**
- * Pushes owned, available inventory (on hand − reserved) to TikTok per mapped warehouse.
- * Supplier catalog stock is never pushed — only units BidOnIce actually owns.
+ * Pushes available stock to TikTok per mapped warehouse. Live stock is strictly owned,
+ * domestic, approved and supplier-authorized. Sandbox may test fresh supplier stock.
+ * Ineligible or inactive mapped balances are explicitly published as zero, not omitted.
  */
 export async function pushInventory(shopDbId: string) {
   const shop = await prisma.tikTokShop.findUniqueOrThrow({ where: { id: shopDbId } });
   const decision = await authorizeExternalAction({ kind: "TIKTOK_INVENTORY_PUSH", entityType: "TikTokShop", entityId: shop.id, summary: "Sync inventory to TikTok" });
   const gw = actionGateway(shop, decision.simulated);
-  const variants = await prisma.productVariant.findMany({ where: { tiktokSkuId: { not: null }, product: { tiktokProductId: { not: null } } }, include: { product: true, balances: { include: { warehouse: true } } } });
+  const live = !shop.isMock && !decision.simulated;
+  const settings = await getSettings();
+  const mapped = live ? new Set((await prisma.tikTokWarehouse.findMany({ where: { shopId: shop.id }, select: { id: true } })).map((w) => w.id)) : null;
+  const variants = await prisma.productVariant.findMany({ where: { tiktokSkuId: { not: null }, product: { tiktokProductId: { not: null } } }, include: { product: true, supplierCatalogItem: true, balances: { include: { warehouse: { include: { supplier: true } } } } } });
   const byProduct = new Map<string, Array<{ skuId: string; warehouseId: string; quantity: number }>>();
   for (const v of variants) {
-    for (const b of v.balances.filter((x) => x.warehouse.tiktokWarehouseId)) {
+    for (const b of v.balances.filter((x) => x.warehouse.tiktokWarehouseId && (!mapped || mapped.has(x.warehouse.tiktokWarehouseId)))) {
       const arr = byProduct.get(v.product.tiktokProductId!) ?? [];
-      arr.push({ skuId: v.tiktokSkuId!, warehouseId: b.warehouse.tiktokWarehouseId!, quantity: Math.max(0, b.onHand - b.reserved) });
+      const quantity = v.product.status === "ACTIVE" ? sourceSellableQuantity(v, b, { live, maxStockAgeHours: settings.dropshipMaxStockAgeHours, now: clock.ms() }) : 0;
+      arr.push({ skuId: v.tiktokSkuId!, warehouseId: b.warehouse.tiktokWarehouseId!, quantity });
       byProduct.set(v.product.tiktokProductId!, arr);
     }
   }

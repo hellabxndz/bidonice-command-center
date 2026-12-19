@@ -7,6 +7,7 @@ import { getSettings } from "../automation/settings";
 import { notify } from "../notifications/notify";
 import { adapterFor, type FulfillmentPayload } from "./adapter";
 import { signedLabelUrl } from "./label-links";
+import { domesticSourceReady, supplierSkuForAssignment } from "../inventory/routing-policy";
 import type { AssignmentStatus, PackageStatus } from "@/generated/prisma/enums";
 
 function appUrl() {
@@ -27,7 +28,7 @@ export async function buildPayload(assignmentId: string): Promise<FulfillmentPay
     if (prev) prev.quantity += l.quantity;
     else grouped.set(key, {
       sku: v.sku,
-      supplierSku: v.supplierCatalogItem?.supplierSku ?? null,
+      supplierSku: supplierSkuForAssignment(v.supplierCatalogItem, a.supplierId),
       title: `${v.product.name} — ${v.title}`,
       quantity: l.quantity,
       imageUrl: v.imageUrl ?? v.product.imageUrl,
@@ -53,7 +54,7 @@ export async function buildPayload(assignmentId: string): Promise<FulfillmentPay
 
 /** Sends a finalized, labeled package to its supplier through the supplier's adapter. */
 export async function dispatchToSupplier(packageId: string) {
-  const a = await prisma.fulfillmentAssignment.findUnique({ where: { packageId }, include: { supplier: true, package: true } });
+  const a = await prisma.fulfillmentAssignment.findUnique({ where: { packageId }, include: { supplier: true, package: { include: { warehouse: true, lines: { where: { status: "ACTIVE" }, include: { order: true, variant: true } } } } } });
   if (!a || !["PENDING", "FAILED"].includes(a.status)) return "SKIPPED";
   if (["CANCELLED", "EXCEPTION"].includes(a.package.status)) return "SKIPPED";
   if (!a.package.labelStorageKey) throw new RetryableError("Shipping label not stored yet", MINUTE);
@@ -64,6 +65,11 @@ export async function dispatchToSupplier(packageId: string) {
     const s = a.supplier;
     if (!s.partnershipConfirmed || s.integrationStatus !== "ACTIVE") throw new PermanentError(`Supplier ${s.name} is not an onboarded, ACTIVE partner`);
     if (!s.approvedForCustomerData) throw new PermanentError(`Supplier ${s.name} is not approved to receive customer shipping documents`);
+    const shop = await prisma.tikTokShop.findUniqueOrThrow({ where: { id: a.package.shopId } });
+    if (!shop.isMock) {
+      if (a.package.warehouse.supplierId !== s.id || !domesticSourceReady({ ...a.package.warehouse, supplier: s })) throw new PermanentError("Supplier assignment is not at an approved active US warehouse");
+      if (a.package.lines.length === 0 || a.package.lines.some((l) => l.variant?.fulfillmentType !== "OWNED" || l.order.tiktokWarehouseId !== a.package.warehouse.tiktokWarehouseId || l.order.isOnHold || !["READY_TO_FULFILL", "IN_FULFILLMENT"].includes(l.order.internalStatus))) throw new PermanentError("Package includes ineligible inventory, an invalid ship-from assignment, or an order no longer ready to ship");
+    }
   }
   const payload = await buildPayload(a.id);
   const adapter = adapterFor(a.method, simulated);

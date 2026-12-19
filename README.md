@@ -4,8 +4,10 @@ Operations platform for BidOnIce's TikTok Shop LIVE jewelry business: order inta
 inventory reservations, buyer consolidation, TikTok Shipping labels, supplier/3PL fulfillment,
 carrier tracking, returns, and real-vs-estimated profit — with a supplier portal and role-based access.
 
-Products can be **owned** (stock you bought and received) or **dropship** (sold from a supplier's
-reported stock and shipped by that supplier) — see `docs/SUPPLIER_ONBOARDING.md`.
+Products can be **owned** (stock you bought and received at an approved US warehouse) or **dropship**
+(supplier-stock planning and sandbox simulation only). Multiple suppliers can directly fulfill owned
+inventory, with separate warehouses, SKU mappings and status updates. Real US orders use only the
+approved, mapped ship-from location — see `docs/SUPPLIER_ONBOARDING.md`.
 
 **Default mode is DEMO.** Nothing real is bought, shipped or written to TikTok until the owner
 connects real accounts, verifies the integration, and switches modes. See `docs/PRODUCTION_BLOCKERS.md`.
@@ -26,7 +28,7 @@ npm run jobs:run -- --loop      # background worker (Vercel Cron does this in pr
 
 | Command | What it does |
 |---|---|
-| `npm test` | 105 tests against a disposable Postgres (`TEST_DATABASE_URL`, wiped each run) |
+| `npm test` | Regression suite against a disposable Postgres (`TEST_DATABASE_URL`, wiped each run) |
 | `npm run simulate` | SIMULATED 12-hour LIVE with 240 sales against the sandbox; writes `docs/SIMULATION_REPORT.md` |
 | `npm run typecheck` / `npm run build` | Type check / production build |
 | `npm run db:backup` / `npm run db:restore-verify` | Logical backup / restore into a disposable DB and verify |

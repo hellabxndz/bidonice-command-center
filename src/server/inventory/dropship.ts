@@ -37,8 +37,8 @@ export async function setDropship(userId: string, input: { variantId: string; ca
       const owned = variant.balances.filter((b) => b.onHand > 0 || b.reserved > 0 || b.inTransit > 0 || b.returned > 0);
       if (owned.length) throw new PermanentError("This SKU still has owned stock (on hand, reserved, inbound or returned). Sell or move it first, or create a separate dropship SKU.");
     } else {
-      const moving = variant.balances.find((b) => b.warehouseId !== wh.id && b.reserved > 0);
-      if (moving) throw new PermanentError("Orders are still reserved at the previous supplier warehouse. Wait until they ship before relinking.");
+      const changingSource = variant.supplierCatalogItemId !== item.id || variant.dropshipWarehouseId !== wh.id;
+      if (changingSource && variant.balances.some((b) => b.reserved > 0)) throw new PermanentError("Orders are still reserved against the previous supplier item. Wait until they ship before relinking.");
       // The previous supplier location no longer sells this SKU.
       for (const b of variant.balances.filter((b) => b.warehouseId !== wh.id)) {
         await tx.inventoryBalance.update({ where: { id: b.id }, data: { onHand: 0 } });

@@ -24,7 +24,7 @@ export default async function SupplierDetail({ params, searchParams }: { params:
   const maxAge = (await getSettings()).dropshipMaxStockAgeHours;
   const ttWarehouses = await prisma.tikTokWarehouse.findMany();
   const stats = await prisma.fulfillmentAssignment.groupBy({ by: ["status"], where: { supplierId: s.id }, _count: true });
-  const owned = await prisma.inventoryBalance.aggregate({ where: { warehouse: { supplierId: s.id } }, _sum: { onHand: true, reserved: true } });
+  const owned = await prisma.inventoryBalance.aggregate({ where: { warehouse: { supplierId: s.id }, variant: { fulfillmentType: "OWNED" } }, _sum: { onHand: true, reserved: true } });
 
   return (
     <>
@@ -85,7 +85,7 @@ export default async function SupplierDetail({ params, searchParams }: { params:
         const shop = fc && fc.type === "SHOPIFY" ? fc : null;
         return (
           <Card title="Automatic inventory sync (dropship)" className="mt-4" actions={s.stockFeedType ? <form action={syncStockNowAction}><input type="hidden" name="supplierId" value={s.id} /><button className="text-xs underline">Sync now</button></form> : null}>
-            <p className="mb-2 text-xs text-silver-2">BidOnIce pulls this supplier&apos;s stock on a schedule and matches it to your catalog by the supplier&apos;s SKU, so dropship SKUs never sell more than they have. A full feed is authoritative: dropship items missing from it go to 0.</p>
+            <p className="mb-2 text-xs text-silver-2">BidOnIce pulls this supplier&apos;s stock on a schedule and matches it by supplier SKU. This is catalog planning and sandbox stock, not owned inventory eligible for live US sales. Missing items in a full feed drop to zero.</p>
             {s.stockFeedType ? (
               <p className={`mb-3 text-sm ${s.lastStockSyncOk === false ? "text-bad" : "text-silver"}`}>
                 <Badge tone={s.lastStockSyncOk === false ? "bad" : s.lastStockSyncOk ? "ok" : "mute"}>{s.stockFeedType.replace("_", " ")}</Badge>{" "}
@@ -154,7 +154,7 @@ export default async function SupplierDetail({ params, searchParams }: { params:
 
       <div className="mt-4 grid gap-4 lg:grid-cols-2">
         <Card title="Wholesale catalog (supplier's stock — not owned)">
-          <p className="mb-2 text-xs text-silver-2">Items linked to a <b>dropship</b> SKU are sold from this stock count. Keep it current (here, the supplier portal or the supplier&apos;s webhook); unknown stock sells nothing.</p>
+          <p className="mb-2 text-xs text-silver-2">Items linked to a <b>dropship</b> SKU use this count in the sandbox. Keep it current via a feed, portal or signed webhook. Live orders use separate owned inventory balances.</p>
           <Table head={["Supplier SKU", "Name", ...(costs ? ["Wholesale"] : []), "Dropship SKU", "Supplier stock", "Updated", ...(canStock ? ["Set stock"] : [])]}>
             {s.catalog.map((ci) => {
               const fresh = ci.variants.length > 0 ? stockFreshness(ci.stockUpdatedAt, maxAge) : "fresh";

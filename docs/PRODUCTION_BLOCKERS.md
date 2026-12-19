@@ -29,12 +29,10 @@ code alone.
 10. Owner E2E confirmation recorded in Settings after the checklist passes.
 11. A period of APPROVAL-mode operation with reconciliation reviewed daily (recommended ≥ 2 weeks).
 
-## Dropship
+## Supplier-stock planning and US fulfillment
 
-- Written agreement with each dropship supplier (resale permission, US warehouse, TikTok handling time,
-  unbranded packaging, photo rights, timely stock updates). Supplier warehouse registered in Seller Center.
-- Confirm TikTok's current US fulfillment/dropshipping rules in Seller University before launch; the
-  official policy page found prohibits using TikTok shipping for sales made outside TikTok.
+- Supplier-reported stock is sandbox/planning only. For live US-local orders, receive owned units into an approved US warehouse and use its exact TikTok warehouse mapping. Confirm current fulfillment policy and authorized supplier arrangements before launch.
+- Test each supplier's inventory feed and fulfillment method independently. Do not mark an API connector verified until an end-to-end test with that partner passes.
 
 ## Auctions
 

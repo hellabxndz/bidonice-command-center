@@ -9,6 +9,7 @@ import { TikTokBusinessError, TikTokPermissionError } from "../tiktok/errors";
 import { enqueue } from "../jobs/queue";
 import { notify } from "../notifications/notify";
 import { storage } from "../storage";
+import { domesticSourceReady } from "../inventory/routing-policy";
 import type { ShipPackageResult } from "../tiktok/types";
 
 /**
@@ -29,7 +30,7 @@ const ACTIVE_FOR_LABEL = ["FINALIZED", "LABEL_PENDING_APPROVAL"];
 async function loadPackage(packageId: string) {
   return prisma.package.findUnique({
     where: { id: packageId },
-    include: { lines: { where: { status: "ACTIVE" }, include: { order: true } }, warehouse: true, supplier: true, labelAttempts: { orderBy: { attemptNumber: "desc" }, take: 1 } },
+    include: { lines: { where: { status: "ACTIVE" }, include: { order: true, variant: true } }, warehouse: true, supplier: true, labelAttempts: { orderBy: { attemptNumber: "desc" }, take: 1 } },
   });
 }
 
@@ -89,6 +90,10 @@ export async function purchaseLabel(packageId: string): Promise<LabelOutcome> {
     const mismatch = pkg.lines.find((l) => l.order.tiktokWarehouseId && l.order.tiktokWarehouseId !== pkg!.warehouse.tiktokWarehouseId);
     if (mismatch) throw new PermanentError(`Order ${mismatch.order.tiktokOrderId} must ship from TikTok warehouse ${mismatch.order.tiktokWarehouseId}, but package is at ${pkg.warehouse.name}`);
     if (!pkg.supplier.partnershipConfirmed || pkg.supplier.integrationStatus !== "ACTIVE") throw new PermanentError(`Supplier ${pkg.supplier.name} is not an onboarded, ACTIVE partner`);
+    if (!shop.isMock) {
+      if (pkg.warehouse.supplierId !== pkg.supplierId || !domesticSourceReady({ ...pkg.warehouse, supplier: pkg.supplier })) throw new PermanentError("Cannot purchase a real label for a non-approved or inactive US fulfillment source");
+      if (pkg.lines.some((l) => l.variant?.fulfillmentType !== "OWNED" || l.order.tiktokWarehouseId !== pkg!.warehouse.tiktokWarehouseId)) throw new PermanentError("Cannot purchase a real label for supplier-reported stock or a missing/mismatched TikTok ship-from assignment");
+    }
   }
 
   // Atomic claim: only one worker can move NONE/FAILED -> IN_FLIGHT.
