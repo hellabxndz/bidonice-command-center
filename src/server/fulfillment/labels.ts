@@ -136,7 +136,13 @@ async function recordLabelSuccess(packageId: string, attemptId: string, res: Shi
     const attemptRow = await tx.labelPurchaseAttempt.findUniqueOrThrow({ where: { id: attemptId } });
     const costCents = res.costCents ?? attemptRow.costCents; // actual charge, else the quote made for this attempt
     await tx.labelPurchaseAttempt.update({ where: { id: attemptId }, data: { state, successMarker: packageId, costCents, externalRef: res.packageId, finishedAt: clock.now() } });
+    // The TikTok package the label was created on is authoritative for this package. Another of our
+    // packages may still hold that id only as a stale pre-label reference (e.g. items of one TikTok
+    // package split between suppliers): release it there. Two LABELLED packages on one TikTok package
+    // would be a real conflict — never resolved silently.
     const conflicting = await tx.package.findFirst({ where: { tiktokPackageId: res.packageId, NOT: { id: packageId } } });
+    const realConflict = Boolean(conflicting && conflicting.labelState === "PURCHASED");
+    if (conflicting && !realConflict) await tx.package.update({ where: { id: conflicting.id }, data: { tiktokPackageId: null } });
     await tx.package.update({
       where: { id: packageId },
       data: {
@@ -146,12 +152,15 @@ async function recordLabelSuccess(packageId: string, attemptId: string, res: Shi
         shippingProvider: res.shippingProvider,
         labelCostCents: costCents,
         labelPurchasedAt: clock.now(),
-        tiktokPackageId: conflicting ? undefined : res.packageId,
+        tiktokPackageId: realConflict ? undefined : res.packageId,
         isSimulated: simulated,
         exceptionReason: null,
         version: { increment: 1 },
       },
     });
+    if (realConflict) {
+      await notify({ type: "shipping.package_conflict", severity: "CRITICAL", title: "Two packages report the same TikTok package", body: `Package ${packageId} and ${conflicting!.id} both have labels on TikTok package ${res.packageId}. Check both in Seller Center before shipping.`, entityType: "Package", entityId: packageId, dedupeKey: `pkg-conflict:${res.packageId}` }, tx);
+    }
     await markApprovalConsumed("LABEL_PURCHASE", packageId, tx);
     await audit({ action: state === "RECOVERED" ? "label.recovered" : "label.purchased", entityType: "Package", entityId: packageId, metadata: { costCents, costSource: res.costCents != null ? "response" : costCents != null ? "quote" : "unknown", simulated, provider: res.shippingProvider } }, tx);
   });

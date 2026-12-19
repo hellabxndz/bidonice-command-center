@@ -23,13 +23,13 @@
     "HOLD_THEN_OK": 11,
     "CANCEL_AFTER_LABEL": 1,
     "BUYER_CANCEL": 8,
-    "labelTimeoutsObserved": 1
+    "labelTimeoutsObserved": 3
   },
   "outcomes": {
-    "IN_FULFILLMENT": 20,
     "CANCELLED": 23,
-    "DELIVERED": 102,
-    "SHIPPED": 5,
+    "SHIPPED": 3,
+    "DELIVERED": 111,
+    "IN_FULFILLMENT": 13,
     "NEEDS_ATTENTION": 16,
     "package:EXCEPTION": 1,
     "package:DELAYED": 9,
@@ -45,8 +45,8 @@
     "labelCostCents": 27072,
     "estPlatformFeesCents": 20603,
     "estimatedProfitCents": 248773,
-    "realizedProfitCents": 195458,
-    "settledOrders": 102,
+    "realizedProfitCents": 227454,
+    "settledOrders": 111,
     "laborCostCents": 30000
   },
   "checks": [
@@ -63,7 +63,12 @@
     {
       "name": "No duplicate shipping label charges",
       "pass": true,
-      "detail": "sandbox charged 53 labels; 53 packages labeled; 53 successful attempts; 0 recovered after timeout"
+      "detail": "sandbox charged 53 labels; 53 packages labeled; 53 successful attempts; 1 recovered after timeout"
+    },
+    {
+      "name": "Every label reaches its supplier",
+      "pass": true,
+      "detail": "53/53 labelled packages have their TikTok package and a stored label document"
     },
     {
       "name": "No oversold inventory",
@@ -98,7 +103,7 @@
     {
       "name": "Accurate settled (realized) profit",
       "pass": true,
-      "detail": "report 195458 vs independent 195458 cents over 102 settled orders"
+      "detail": "report 227454 vs independent 227454 cents over 111 settled orders"
     },
     {
       "name": "Reliable recovery after temporary outages",

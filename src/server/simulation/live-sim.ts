@@ -11,6 +11,7 @@ import { startLiveSession, endLiveSession } from "../live/sessions";
 import { applySupplierAction } from "../suppliers/dispatch";
 import { supplierFaults } from "../suppliers/adapter";
 import { financialReport } from "../finance/reports";
+import { setDropship, updateSupplierStock } from "../inventory/dropship";
 import {
   sandboxControl, resetSandboxControl, sandboxCreateOrder, sandboxUpdateOrder, sandboxCancelOrder, sandboxCarrierScan, sandboxSettleOrder,
 } from "../tiktok/sandbox";
@@ -64,11 +65,13 @@ export type SimReport = {
 
 type Fate = "OK" | "UNPAID_NEVER_PAID" | "BUYER_CANCEL" | "HOLD_THEN_OK" | "CANCEL_AFTER_LABEL";
 
-export async function runLiveSimulation(opts: { seed?: number; sales?: number; hours?: number; log?: (m: string) => void } = {}): Promise<SimReport> {
+export async function runLiveSimulation(opts: { seed?: number; sales?: number; hours?: number; multiSupplier?: boolean; log?: (m: string) => void } = {}): Promise<SimReport> {
   const seed = opts.seed ?? 240_12;
   const SALES = opts.sales ?? 240;
   const HOURS = opts.hours ?? 12;
   const log = opts.log ?? (() => undefined);
+  const multi = Boolean(opts.multiSupplier);
+  const scale = Math.max(1, SALES / 240); // stock and buyers grow with volume; the "hot" SKU stays scarce
   const rng = mulberry32(seed);
   const T0 = new Date("2026-12-05T00:00:00Z");
   clock.set(T0);
@@ -85,14 +88,38 @@ export async function runLiveSimulation(opts: { seed?: number; sales?: number; h
   const wh = await prisma.warehouse.create({ data: { supplierId: supplier.id, name: "Simulated US Warehouse", addressLine1: "0 Simulation Way", city: "Dallas", state: "TX", postalCode: "75001", isApprovedShipFrom: true, tiktokWarehouseId: `SIMWH${seed}` } });
   const product = await prisma.product.create({ data: { name: "Simulation catalog", category: "TENNIS_BRACELET", stoneType: "CZ" } });
   const variants: Array<(typeof CATALOG)[number] & { id: string; skuId: string }> = [];
-  for (const [i, c] of CATALOG.entries()) {
+  // Multi-supplier: a second supplier dropships two SKUs from its own US warehouse.
+  const supplier2 = multi ? await prisma.supplier.create({ data: { name: "Simulated Supplier B (not a real partner)", slug: `sim-supplier-b-${seed}`, integrationMethod: "PORTAL", integrationStatus: "SANDBOX", fulfillmentFeeCents: SUPPLIER_FEES.fulfillment, shippingFeeCents: SUPPLIER_FEES.shipping, packagingFeeCents: SUPPLIER_FEES.packaging } }) : null;
+  const wh2 = supplier2 ? await prisma.warehouse.create({ data: { supplierId: supplier2.id, name: "Simulated US Warehouse B", addressLine1: "1 Simulation Ave", city: "Columbus", state: "OH", postalCode: "43004", isApprovedShipFrom: true, tiktokWarehouseId: `SIMWHB${seed}` } }) : null;
+  const dropshipIdx = new Set(multi ? [3, 4] : []);
+  const dropshipItems: Array<{ catalogItemId: string; variantId: string; initial: number }> = [];
+  for (const [i, c0] of CATALOG.entries()) {
+    const c = { ...c0, stock: c0.sku === "SIM-RG-HOT-GLD" ? c0.stock : Math.round(c0.stock * scale) };
     const v = await prisma.productVariant.create({ data: { productId: product.id, sku: c.sku, tiktokSkuId: `SIMSKU${seed}-${i}`, title: c.title, wholesaleCostCents: c.wholesale, importCostCents: c.importC, packagingCostCents: c.packaging, listPriceCents: c.price[1], minSellPriceCents: c.price[0], weightGrams: c.weight, defaultSupplierId: supplier.id, lowStockThreshold: 5 } });
-    await prisma.inventoryBalance.create({ data: { variantId: v.id, warehouseId: wh.id, onHand: c.stock } });
+    if (dropshipIdx.has(i)) {
+      // Supplier price = our landed unit cost, so the independent profit check stays exact.
+      const item = await prisma.supplierCatalogItem.create({ data: { supplierId: supplier2!.id, supplierSku: `B-${c.sku}`, name: c.title, wholesaleCostCents: c.wholesale + c.importC } });
+      await setDropship(owner.id, { variantId: v.id, catalogItemId: item.id, warehouseId: wh2!.id });
+      await updateSupplierStock({ catalogItemId: item.id, quantity: c.stock, via: "FEED" });
+      dropshipItems.push({ catalogItemId: item.id, variantId: v.id, initial: c.stock });
+    } else {
+      await prisma.inventoryBalance.create({ data: { variantId: v.id, warehouseId: wh.id, onHand: c.stock } });
+    }
     variants.push({ ...c, id: v.id, skuId: v.tiktokSkuId! });
   }
+  // The dropship supplier's feed refreshes hourly: its count = what it started with − what it has shipped.
+  let lastFeedAt = clock.ms();
+  const refreshSupplierFeed = async () => {
+    if (!wh2 || clock.ms() - lastFeedAt < HOUR) return;
+    lastFeedAt = clock.ms();
+    for (const d of dropshipItems) {
+      const b = await prisma.inventoryBalance.findUniqueOrThrow({ where: { variantId_warehouseId: { variantId: d.variantId, warehouseId: wh2.id } } });
+      await updateSupplierStock({ catalogItemId: d.catalogItemId, quantity: d.initial - b.sold, via: "FEED" });
+    }
+  };
 
   // ── Generate the sales plan ──
-  const buyers = Array.from({ length: 70 }, (_, i) => ({ id: `simbuyer-${seed}-${i}`, zip: String(10000 + Math.floor(rng() * 89999)), state: ["TX", "CA", "NY", "FL", "GA", "IL"][i % 6] }));
+  const buyers = Array.from({ length: Math.round(70 * scale) }, (_, i) => ({ id: `simbuyer-${seed}-${i}`, zip: String(10000 + Math.floor(rng() * 89999)), state: ["TX", "CA", "NY", "FL", "GA", "IL"][i % 6] }));
   const pickBuyer = () => buyers[Math.min(buyers.length - 1, Math.floor(buyers.length * rng() ** 2.2))]; // skewed: repeat buyers
   const pickVariant = () => {
     const total = variants.reduce((a, v) => a + v.weightPick, 0);
@@ -137,6 +164,7 @@ export async function runLiveSimulation(opts: { seed?: number; sales?: number; h
   };
 
   const tick = async () => {
+    await refreshSupplierFeed();
     await scheduleTick();
     await runJobs({ maxJobs: 2000, budgetMs: 300_000, batchSize: 25 });
   };
@@ -167,7 +195,8 @@ export async function runLiveSimulation(opts: { seed?: number; sales?: number; h
         onHold: p.fate === "HOLD_THEN_OK" || p.fate === "BUYER_CANCEL",
         shippingFeeCents: rng() < 0.5 ? 0 : 399,
         taxCents: Math.round(p.items.reduce((a, i) => a + i.price, 0) * 0.0825),
-        warehouseId: wh.tiktokWarehouseId!,
+        // Multi-supplier orders are split per supplier by BidOnIce, so no single assigned warehouse here.
+        warehouseId: multi ? undefined : wh.tiktokWarehouseId!,
       });
       await send(p.orderId, o.status, `sim-${p.orderId}-0`);
       if (p.fate === "HOLD_THEN_OK") {
@@ -218,9 +247,9 @@ export async function runLiveSimulation(opts: { seed?: number; sales?: number; h
   }
 
   // ── Supplier works the portal queue; carriers scan ──
-  const assignments = await prisma.fulfillmentAssignment.findMany({ where: { supplierId: supplier.id, status: "SENT" }, include: { package: true } });
+  const assignments = await prisma.fulfillmentAssignment.findMany({ where: { supplierId: { in: [supplier.id, ...(supplier2 ? [supplier2.id] : [])] }, status: "SENT" }, include: { package: true } });
   for (const a of assignments) {
-    const actor = { supplierId: supplier.id, via: "PORTAL" as const };
+    const actor = { supplierId: a.supplierId, via: "PORTAL" as const };
     await applySupplierAction(a.id, actor, "ACKNOWLEDGE");
     await applySupplierAction(a.id, actor, "START_PACKING");
     await applySupplierAction(a.id, actor, "PACKED");
@@ -264,11 +293,11 @@ export async function runLiveSimulation(opts: { seed?: number; sales?: number; h
     await tick();
   }
 
-  return verify({ seed, shop, wh, variants, plan, sales, session, injected, T0, liveEnd, stalled, cancelAfterLabel: cancelAfterLabel.map((p) => p.orderId) });
+  return verify({ seed, shop, wh, wh2, variants, plan, sales, session, injected, T0, liveEnd, stalled, cancelAfterLabel: cancelAfterLabel.map((p) => p.orderId) });
 }
 
 async function verify(ctx: {
-  seed: number; shop: { id: string; shopId: string }; wh: { id: string }; variants: Array<(typeof CATALOG)[number] & { id: string; skuId: string }>; plan: Array<{ orderId: string; fate: Fate; items: unknown[] }>;
+  seed: number; shop: { id: string; shopId: string }; wh: { id: string }; wh2: { id: string } | null; variants: Array<(typeof CATALOG)[number] & { id: string; skuId: string }>; plan: Array<{ orderId: string; fate: Fate; items: unknown[] }>;
   sales: number; session: { id: string }; injected: Record<string, number>; T0: Date; liveEnd: Date; stalled: Set<string>; cancelAfterLabel: string[];
 }): Promise<SimReport> {
   const checks: SimCheck[] = [];
@@ -290,8 +319,13 @@ async function verify(ctx: {
   const successAttempts = pkgs.flatMap((p) => p.labelAttempts).filter((a) => a.successMarker).length;
   check("No duplicate shipping label charges", sandboxControl.labelPurchases === purchased && successAttempts === purchased, `sandbox charged ${sandboxControl.labelPurchases} labels; ${purchased} packages labeled; ${successAttempts} successful attempts; ${pkgs.flatMap((p) => p.labelAttempts).filter((a) => a.state === "RECOVERED").length} recovered after timeout`);
 
+  // 3b. Every labelled package can reach its supplier: TikTok package recorded and label PDF stored.
+  const labelled = pkgs.filter((p) => p.labelState === "PURCHASED");
+  const unusable = labelled.filter((p) => !p.tiktokPackageId || !p.labelStorageKey);
+  check("Every label reaches its supplier", unusable.length === 0, `${labelled.length - unusable.length}/${labelled.length} labelled packages have their TikTok package and a stored label document`);
+
   // 4. No oversold inventory.
-  const balances = await prisma.inventoryBalance.findMany({ where: { warehouseId: ctx.wh.id }, include: { variant: true } });
+  const balances = await prisma.inventoryBalance.findMany({ where: { warehouseId: { in: [ctx.wh.id, ...(ctx.wh2 ? [ctx.wh2.id] : [])] } }, include: { variant: true } });
   const invOk = balances.every((b) => b.onHand >= 0 && b.reserved >= 0 && b.reserved <= b.onHand);
   const conservation = balances.every((b) => {
     const initial = ctx.variants.find((v) => v.id === b.variantId)!.stock;

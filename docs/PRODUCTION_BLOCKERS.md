@@ -29,10 +29,20 @@ code alone.
 10. Owner E2E confirmation recorded in Settings after the checklist passes.
 11. A period of APPROVAL-mode operation with reconciliation reviewed daily (recommended ≥ 2 weeks).
 
-## Supplier-stock planning and US fulfillment
+## Suppliers and multi-supplier fulfillment
 
-- Supplier-reported stock is sandbox/planning only. For live US-local orders, receive owned units into an approved US warehouse and use its exact TikTok warehouse mapping. Confirm current fulfillment policy and authorized supplier arrangements before launch.
-- Test each supplier's inventory feed and fulfillment method independently. Do not mark an API connector verified until an end-to-end test with that partner passes.
+- **No supplier connector is verified.** CJdropshipping is implemented from CJ's official API docs but
+  untested with a real account; a few request bodies (label upload, cancel) came from summarised doc
+  pages (`CJDROPSHIPPING_SETUP.md`). Run one supervised CJ order before relying on it.
+- Each dropship supplier needs a **US warehouse listed in your Seller Center**; China-warehouse stock
+  cannot fulfil TikTok US orders (cross-border orders are not permitted on the US platform).
+- **Live orders mixing items from different suppliers' warehouses** are flagged for review rather than
+  split automatically: a TikTok order carries one assigned warehouse, and how TikTok reports per-package
+  warehouses for split orders must be verified with the real API first. Single-supplier orders and
+  sandbox multi-supplier orders route and split automatically.
+- Confirm current TikTok US fulfillment rules for supplier-shipped (dropship) orders with your account
+  manager; the official pages checked (Dec 2026) allow third-party warehouses listed in Seller Center and
+  require shipping from the warehouse TikTok assigns.
 
 ## Auctions
 
@@ -48,6 +58,10 @@ code alone.
 - Refunds, returns and replacements are decided in the app but executed in TikTok Seller Center's
   after-sales flow (no automated refund calls).
 - Label cost of a label recovered after a timeout uses the quoted price until settlement data arrives.
+- TikTok's API does not expose an available-to-withdraw balance here; Finances shows pending payouts
+  and recent payouts instead.
+- Supplier payables are estimates (goods + per-package fees from hand-off, approved POs) until you
+  record payments; check them against supplier invoices.
 - Package splitting after a supplier reports a partial shortage is handled by exception + manual action.
 - Simulation timing includes random retry jitter, so exact figures vary between runs; the invariants
   must pass on every run.

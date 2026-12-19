@@ -30,16 +30,19 @@ async function main() {
   await prisma.$executeRawUnsafe(`TRUNCATE ${tables.map((t) => `"${t.tablename}"`).join(", ")} RESTART IDENTITY CASCADE`);
   const { runLiveSimulation } = await import("../src/server/simulation/live-sim");
   const started = Date.now();
-  const report = await runLiveSimulation({ seed: Number(process.env.SIM_SEED ?? 24012), log: (m) => console.log(m) });
+  const sales = Number(process.env.SIM_SALES ?? 240);
+  const multiSupplier = process.env.SIM_MULTI === "1";
+  const name = process.env.SIM_REPORT_NAME ?? "SIMULATION_REPORT";
+  const report = await runLiveSimulation({ seed: Number(process.env.SIM_SEED ?? 24012), sales, multiSupplier, log: (m) => console.log(m) });
   mkdirSync("docs", { recursive: true });
-  writeFileSync("docs/simulation-report.json", JSON.stringify(report, null, 2));
+  writeFileSync(`docs/${name.toLowerCase().replace(/_/g, "-")}.json`, JSON.stringify(report, null, 2));
   const money = (c: number) => `$${(c / 100).toFixed(2)}`;
   const md = [
     "# SIMULATED LIVE session report",
     "",
     "> **Simulation only.** Sandbox TikTok gateway, simulated suppliers and carrier scans. No real API calls, labels, purchases or shipments. This is not a live production test.",
     "",
-    `Seed ${report.seed} · ${report.sales} sales · ${report.orders} orders · ${report.buyers} buyers · runtime ${((Date.now() - started) / 1000).toFixed(1)} s`,
+    `Seed ${report.seed} · ${report.sales} sales · ${report.orders} orders · ${report.buyers} buyers · ${multiSupplier ? "2 suppliers (owned + dropship)" : "1 supplier (owned stock)"} · runtime ${((Date.now() - started) / 1000).toFixed(1)} s`,
     `Virtual timeline: LIVE ${report.timeline.liveStart} → ${report.timeline.liveEnd}, settled by ${report.timeline.finishedAt}`,
     "",
     "## Injected faults",
@@ -59,7 +62,7 @@ async function main() {
     `**Overall: ${report.passed ? "ALL CHECKS PASSED (simulation)" : "FAILURES PRESENT"}**`,
     "",
   ].join("\n");
-  writeFileSync("docs/SIMULATION_REPORT.md", md);
+  writeFileSync(`docs/${name}.md`, md);
   console.log(md);
   await prisma.$disconnect();
   process.exit(report.passed ? 0 : 2);

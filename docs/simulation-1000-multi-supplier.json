@@ -1,0 +1,120 @@
+{
+  "seed": 24012,
+  "simulated": true,
+  "sales": 1000,
+  "orders": 707,
+  "buyers": 234,
+  "timeline": {
+    "liveStart": "2026-12-05T00:00:00.000Z",
+    "liveEnd": "2026-12-05T12:00:00.000Z",
+    "finishedAt": "2026-12-12T08:00:00.000Z"
+  },
+  "injected": {
+    "duplicateWebhooks": 101,
+    "staleSnapshots": 45,
+    "outageMinutes": 30,
+    "rateLimitRatePct": 3,
+    "labelTimeoutRatePct": 5,
+    "supplierErrorRatePct": 10,
+    "stalledShipments": 27,
+    "neverPickedUp": 7,
+    "OK": 579,
+    "HOLD_THEN_OK": 45,
+    "UNPAID_NEVER_PAID": 47,
+    "BUYER_CANCEL": 26,
+    "CANCEL_AFTER_LABEL": 10,
+    "labelTimeoutsObserved": 22
+  },
+  "outcomes": {
+    "CANCELLED": 83,
+    "IN_FULFILLMENT": 67,
+    "DELIVERED": 422,
+    "NEEDS_ATTENTION": 91,
+    "SHIPPED": 44,
+    "package:EXCEPTION": 11,
+    "package:DELAYED": 54,
+    "package:DELIVERED": 354,
+    "consolidatedMultiItemPackages": 156,
+    "labelsPurchased": 419
+  },
+  "money": {
+    "grossProductSalesCents": 1317550,
+    "netRevenueCents": 1420567,
+    "taxExcludedCents": 108708,
+    "productCostCents": 154185,
+    "labelCostCents": 202414,
+    "estPlatformFeesCents": 85245,
+    "estimatedProfitCents": 910789,
+    "realizedProfitCents": 729818,
+    "settledOrders": 422,
+    "laborCostCents": 30000
+  },
+  "checks": [
+    {
+      "name": "All orders ingested after outages",
+      "pass": true,
+      "detail": "707/707 orders in database"
+    },
+    {
+      "name": "No duplicate shipments",
+      "pass": true,
+      "detail": "744 labeled lines, 744 unique"
+    },
+    {
+      "name": "No duplicate shipping label charges",
+      "pass": true,
+      "detail": "sandbox charged 419 labels; 419 packages labeled; 419 successful attempts; 10 recovered after timeout"
+    },
+    {
+      "name": "Every label reaches its supplier",
+      "pass": true,
+      "detail": "419/419 labelled packages have their TikTok package and a stored label document"
+    },
+    {
+      "name": "No oversold inventory",
+      "pass": true,
+      "detail": "constraints hold; units conserved (onHand + sold = purchased) for all 6 SKUs; limited SKU: 12 committed of 12"
+    },
+    {
+      "name": "No cancelled or unpaid order fulfilled",
+      "pass": true,
+      "detail": "0 cancelled orders shipped; 0 unpaid/on-hold orders holding stock"
+    },
+    {
+      "name": "Cancel-after-label packages stopped",
+      "pass": true,
+      "detail": "11 package(s) held in EXCEPTION for TikTok void process"
+    },
+    {
+      "name": "Failed orders clearly visible",
+      "pass": true,
+      "detail": "91 order(s) NEEDS_ATTENTION with reason + critical alert (oversell prevented on limited SKU)"
+    },
+    {
+      "name": "Accurate sales totals",
+      "pass": true,
+      "detail": "revenue 1420567 vs TikTok 1420567 cents; units 731 vs 731; tax excluded 108708 vs 108708"
+    },
+    {
+      "name": "Accurate estimated profit",
+      "pass": true,
+      "detail": "report 910789 vs independent 910789 cents"
+    },
+    {
+      "name": "Accurate settled (realized) profit",
+      "pass": true,
+      "detail": "report 729818 vs independent 729818 cents over 422 settled orders"
+    },
+    {
+      "name": "Reliable recovery after temporary outages",
+      "pass": true,
+      "detail": "0 jobs stuck running, 0 dead-lettered"
+    },
+    {
+      "name": "Shipment status only from carrier scans",
+      "pass": true,
+      "detail": "354 packages in transit/delivered; 377 have carrier scans; 54 flagged delayed/lost"
+    }
+  ],
+  "passed": true
+}

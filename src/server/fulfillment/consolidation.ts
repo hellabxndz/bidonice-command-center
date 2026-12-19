@@ -136,8 +136,30 @@ export async function finalizePackage(packageId: string): Promise<"FINALIZED" | 
 
   // 2) Respect TikTok's consolidation rules: lines in different TikTok packages can only ship
   //    together if TikTok lists them as combinable. Otherwise split.
-  const ttPkgIds = [...new Set(current.lines.map((l) => l.tiktokPackageId).filter(Boolean))] as string[];
+  let ttPkgIds = [...new Set(current.lines.map((l) => l.tiktokPackageId).filter(Boolean))] as string[];
   let result: "FINALIZED" | "SPLIT" = "FINALIZED";
+  // TikTok combines WHOLE packages. A TikTok package that also holds items routed to a different
+  // BidOnIce package (another supplier/warehouse) must never be combined: that would drag those
+  // items along and strand the other package on an emptied TikTok package. Ship such lines in their
+  // own package, and still combine the rest.
+  if (ttPkgIds.length > 1) {
+    const sharedIds = [...new Set((await prisma.orderLine.findMany({ where: { tiktokPackageId: { in: ttPkgIds }, status: "ACTIVE", NOT: { packageId } }, select: { tiktokPackageId: true } })).map((l) => l.tiktokPackageId!))];
+    if (sharedIds.length) {
+      result = "SPLIT";
+      // Keep one shared TikTok package here if every TikTok package is shared; move the rest out.
+      const moveOut = sharedIds.length === ttPkgIds.length ? sharedIds.slice(1) : sharedIds;
+      for (const sharedId of moveOut) {
+        const lines = current.lines.filter((l) => l.tiktokPackageId === sharedId);
+        const np = await prisma.package.create({
+          data: { buyerKey: current.buyerKey, shopId: current.shopId, warehouseId: current.warehouseId, supplierId: current.supplierId, liveSessionId: current.liveSessionId, shipByDeadline: current.shipByDeadline, finalizeAfter: clock.now(), isSimulated: current.isSimulated },
+        });
+        await prisma.orderLine.updateMany({ where: { id: { in: lines.map((l) => l.id) } }, data: { packageId: np.id } });
+        await finalizeContents(np.id, sharedId);
+      }
+      ttPkgIds = ttPkgIds.filter((id) => !moveOut.includes(id));
+      await audit({ action: "package.split", entityType: "Package", entityId: packageId, metadata: { reason: "A TikTok package also holds items for another supplier's package", separated: moveOut } });
+    }
+  }
   let combinedTikTokPackageId = ttPkgIds[0] ?? null;
   if (ttPkgIds.length > 1) {
     const decision = await authorizeExternalAction({ kind: "TIKTOK_PACKAGE_COMBINE", entityType: "Package", entityId: packageId, summary: `Combine ${ttPkgIds.length} TikTok packages` });
@@ -152,7 +174,8 @@ export async function finalizePackage(packageId: string): Promise<"FINALIZED" | 
     if (group) {
       const keep = decision.simulated && !shop.isMock ? ttPkgIds[0] : (await gw.combinePackages(ttPkgIds)).packageId;
       combinedTikTokPackageId = keep;
-      await prisma.orderLine.updateMany({ where: { id: { in: current.lines.map((l) => l.id) } }, data: { tiktokPackageId: keep } });
+      const remaining = await prisma.orderLine.findMany({ where: { packageId, status: "ACTIVE" }, select: { id: true } });
+      await prisma.orderLine.updateMany({ where: { id: { in: remaining.map((l) => l.id) } }, data: { tiktokPackageId: keep } });
       await audit({ action: "package.combined", entityType: "Package", entityId: packageId, metadata: { tiktokPackages: ttPkgIds, kept: keep, simulated: decision.simulated } });
     } else {
       // Split by TikTok package: first group stays, others become their own packages.

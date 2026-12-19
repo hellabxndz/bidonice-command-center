@@ -5,6 +5,7 @@ import { enqueue } from "@/server/jobs/queue";
 import { setOfferStatus, switchToOffer, updateSupplierStock, upsertOffer } from "@/server/inventory/dropship";
 import { applyOrderSnapshot } from "@/server/orders/ingest";
 import { buildPayload } from "@/server/suppliers/dispatch";
+import { finalizePackage } from "@/server/fulfillment/consolidation";
 import type { TtsOrder } from "@/server/tiktok/types";
 import { drain, nextOrderId, placeOrder, resetDb, seedFixture, type Fixture } from "./helpers";
 
@@ -154,6 +155,35 @@ describe("live routing (real shop): TikTok's warehouse assignment is binding", (
 });
 
 describe("orders spanning several suppliers", () => {
+  it("never combines a TikTok package that also holds another supplier's items (no wasted labels)", async () => {
+    await switchToOffer(f.owner.id, offerB.id); // chain → supplier B; bracelets are owned at supplier A
+    // The bracelet-only order comes first, so a combine would keep ITS TikTok package and empty the
+    // mixed order's package — stranding supplier B's chain on an emptied TikTok package.
+    const o2 = nextOrderId();
+    await placeOrder(f, { orderId: o2, buyer: "same-buyer", items: [{ lineItemId: `${o2}-1`, skuId: "TTS-2", sellerSku: "TB-4MM-8-GLD", productName: "Bracelet 4mm", priceCents: 1500 }] });
+    const o1 = nextOrderId();
+    await placeOrder(f, { orderId: o1, buyer: "same-buyer", items: [lineFor(o1, 1), { lineItemId: `${o1}-2`, skuId: "TTS-1", sellerSku: "TB-3MM-7-SLV", productName: "Bracelet", priceCents: 1200 }] });
+    await drain();
+    // Worst case seen at 1,000 orders/day: supplier B's package is finalized (label queued) first,
+    // then supplier A's package — spanning both orders' TikTok packages — would combine them.
+    clock.advance(31 * MINUTE);
+    const bPkgFirst = await prisma.package.findFirstOrThrow({ where: { supplierId: f.supB.id } });
+    const aPkg = await prisma.package.findFirstOrThrow({ where: { supplierId: f.supA.id } });
+    await finalizePackage(bPkgFirst.id);
+    await finalizePackage(aPkg.id);
+    await fulfil();
+    const pkgs = await prisma.package.findMany({ include: { lines: true } });
+    expect(pkgs.every((p) => p.labelState === "PURCHASED")).toBe(true);
+    // One label per real shipment: the sandbox charged exactly as many labels as we bought.
+    const labelled = await prisma.sandboxRecord.findMany({ where: { kind: "package" } });
+    const charged = labelled.filter((r) => (r.data as { labelPurchased?: boolean }).labelPurchased);
+    expect(charged).toHaveLength(pkgs.length);
+    expect(charged.every((r) => ((r.data as { line_item_ids: string[] }).line_item_ids ?? []).length > 0)).toBe(true);
+    // Supplier B ships only the chain; supplier A ships the bracelets.
+    const bPkg = pkgs.filter((p) => p.supplierId === f.supB.id);
+    expect(bPkg.flatMap((p) => p.lines.map((l) => l.sku))).toEqual(["MULTI-CHAIN"]);
+  });
+
   it("splits one order into one package per supplier, each supplier seeing only its own items", async () => {
     await switchToOffer(f.owner.id, offerB.id); // chain ships from supplier B; bracelet is owned stock at supplier A
     const id = nextOrderId();

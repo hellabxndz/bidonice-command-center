@@ -50,6 +50,11 @@ Jobs ──► TikTokGateway (LiveTikTokClient | Sandbox) / SupplierAdapter / St
 | No overselling | Conditional `UPDATE … WHERE onHand - reserved >= qty` + DB CHECK constraints; all-or-nothing per order; failures → NEEDS_ATTENTION + critical alert |
 | Dropship mode | A SKU marked DROPSHIP is linked to one supplier catalog item and warehouse; the supplier's reported count is mirrored into a supplier-stock balance (`onHand = max(reported, reserved)`) so the same conditional reservation prevents overselling; never counted as owned (valuation, POs, restock); alerts for counts below committed orders and for counts older than 24h (`inventory/dropship.ts`) |
 | Supplier inventory sync | Scheduled pull from a supplier CSV/JSON feed or Shopify (client-credentials app) matched by supplier SKU; full feed authoritative (missing → 0); per-supplier safety buffer; SKUs stop selling past the max stock age; HTTPS-only public feed hosts, 10 MB / 20 s limits, credentials encrypted (`suppliers/stock-feed.ts`) |
+| Supplier independence | `SupplierOffer`: several supplier sources per SKU; ACTIVE sells, STANDBY compares; switching is a status change; in-flight orders keep their source; line cost from the routed source (`inventory/dropship.ts`) |
+| Supplier connectors | Standard interface with capability flags; generic (portal/webhook/REST/file/manual) and CJdropshipping from official docs, marked untested (`suppliers/connectors/*`, `suppliers/connector-sync.ts`) |
+| No duplicate supplier orders | Atomic claim on the assignment before sending; CJ order number / webhook Idempotency-Key as second layer (`suppliers/dispatch.ts`) |
+| Multi-supplier consolidation | Never combine a TikTok package that also holds another supplier's items; labelled TikTok package is authoritative (`fulfillment/consolidation.ts`, `fulfillment/labels.ts`) |
+| Pricing & cash | Minimum profitable price (exact cents), per-SKU/per-source checks, supplier payables, working capital (`finance/pricing.ts`, `profitability.ts`, `cash.ts`) |
 | Supplier catalog ≠ owned stock | `SupplierCatalogItem.supplierReportedStock` is display-only; reservations use `InventoryBalance` only |
 | No duplicate labels | Atomic NONE/FAILED→IN_FLIGHT claim; unique `successMarker`; unique tracking number; timeouts → NEEDS_VERIFICATION → TikTok is queried before any retry |
 | No fake labels / tracking | Sandbox output is watermarked "SIMULATED - NOT A VALID SHIPPING LABEL", tracking prefixed `SIM-`, rows flagged `isSimulated` |
@@ -87,3 +92,4 @@ added to the recovery test.
 | 8 Simulation | 240-sale 12-hour LIVE with injected faults, 12 invariants | `simulation.test.ts`, `npm run simulate` |
 | 9 UI & portal | All 10 sections + supplier portal + API routes | `next build`, Playwright smoke tests, `ui-services.test.ts` |
 | 10 Deployment & docs | vercel.json, env template, backup/restore, docs | backup→restore verified locally |
+| 11 Supplier independence (Dec 19) | deploy fixes, PR #1, supplier sources, connectors + CJ, pricing, cash, dashboard | 155 tests; 200/1,000-sale multi-supplier simulations 13/13 — see `FINAL_REPORT.md` |

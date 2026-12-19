@@ -1,3 +1,4 @@
+import { enqueue } from "../jobs/queue";
 import { prisma } from "@/lib/db";
 import { clock, DAY } from "@/lib/clock";
 import { parseMoneyToCents } from "@/lib/money";
@@ -5,7 +6,7 @@ import { gatewayForShop } from "../tiktok/gateway";
 import { notify } from "../notifications/notify";
 
 /** Pulls TikTok statements and per-order settlement transactions (authoritative realized amounts). */
-export async function syncSettlements(shopDbId: string, lookbackDays = 14) {
+export async function syncSettlements(shopDbId: string, lookbackDays = 14, timeBudgetMs = 40_000) {
   const shop = await prisma.tikTokShop.findUniqueOrThrow({ where: { id: shopDbId } });
   const gw = gatewayForShop(shop);
   const nowS = Math.floor(clock.ms() / 1000);
@@ -25,14 +26,25 @@ export async function syncSettlements(shopDbId: string, lookbackDays = 14) {
     };
     await prisma.financeStatement.upsert({ where: { tiktokStatementId: s.id }, create: { tiktokStatementId: s.id, ...data }, update: data });
   }
-  // Orders that have shipped/delivered and have no settlement yet.
-  const candidates = await prisma.order.findMany({
-    where: { shopId: shop.id, internalStatus: { in: ["SHIPPED", "DELIVERED", "COMPLETED", "CANCELLED"] }, settlements: { none: {} }, updatedAt: { gte: new Date(clock.ms() - 60 * DAY) } },
-    select: { id: true, tiktokOrderId: true },
-    take: 200,
-  });
+  // Orders that have shipped/delivered (or were cancelled) and have no settlement yet. Paged by id so
+  // every candidate is checked each run — cancelled orders that never settle cannot crowd out real
+  // settlements at high volume. Work beyond the time budget continues in a follow-up run.
+  const startedAt = Date.now();
   let settled = 0;
+  let checked = 0;
+  let cursor: string | undefined;
+  let more = true;
+  while (more) {
+    const candidates = await prisma.order.findMany({
+      where: { shopId: shop.id, internalStatus: { in: ["SHIPPED", "DELIVERED", "COMPLETED", "CANCELLED"] }, settlements: { none: {} }, updatedAt: { gte: new Date(clock.ms() - 60 * DAY) }, ...(cursor ? { id: { gt: cursor } } : {}) },
+      select: { id: true, tiktokOrderId: true },
+      orderBy: { id: "asc" },
+      take: 200,
+    });
+    more = candidates.length === 200;
+    cursor = candidates.at(-1)?.id;
   for (const o of candidates) {
+    checked++;
     const txns = await gw.getOrderStatementTransactions(o.tiktokOrderId);
     for (const t of txns) {
       const abs = (v?: string) => Math.abs(parseMoneyToCents(v));
@@ -58,10 +70,15 @@ export async function syncSettlements(shopDbId: string, lookbackDays = 14) {
       settled++;
     }
   }
+    if (more && Date.now() - startedAt > timeBudgetMs) {
+      await enqueue("finance.sync", { shopId: shop.id }, { delayMs: 60_000 });
+      break;
+    }
+  }
   // Delivered more than 21 days ago and still unsettled -> unreconciled payment alert.
   const stale = await prisma.order.count({ where: { shopId: shop.id, internalStatus: { in: ["DELIVERED", "COMPLETED"] }, deliveredAt: { lt: new Date(clock.ms() - 21 * DAY) }, settlements: { none: {} } } });
   if (stale > 0) {
     await notify({ type: "finance.unreconciled", severity: "WARNING", title: "Unreconciled payments", body: `${stale} delivered order(s) have no TikTok settlement after 21 days. Review in Finances.`, dedupeKey: `unreconciled:${shop.id}:${clock.now().toISOString().slice(0, 10)}`, audience: ["OWNER"] });
   }
-  return { statements: statements.length, transactions: settled };
+  return { statements: statements.length, checked, transactions: settled };
 }

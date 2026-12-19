@@ -82,6 +82,10 @@ export async function dispatchToSupplier(packageId: string) {
       if (a.package.lines.length === 0 || a.package.lines.some((l) => l.order.tiktokWarehouseId !== a.package.warehouse.tiktokWarehouseId || l.order.isOnHold || !["READY_TO_FULFILL", "IN_FULFILLMENT"].includes(l.order.internalStatus))) throw new PermanentError("Package has an invalid ship-from assignment or an order no longer ready to ship");
     }
   }
+  // Atomic claim: of any concurrent dispatches for this assignment, exactly one may send.
+  // (Second layer: CJ dedupes by orderNumber; webhook/API adapters send an Idempotency-Key.)
+  const claim = await prisma.fulfillmentAssignment.updateMany({ where: { id: a.id, status: a.status, dispatchAttempts: a.dispatchAttempts }, data: { dispatchAttempts: { increment: 1 } } });
+  if (claim.count !== 1) return "CONTENDED";
   const payload = await buildPayload(a.id);
   // A supplier-specific connector (e.g. CJ) submits the order itself; otherwise the generic adapter
   // for the integration method (portal / webhook / REST API / file / manual). Demo never calls out.
@@ -94,7 +98,7 @@ export async function dispatchToSupplier(packageId: string) {
       : await adapter.send(a.supplier, payload);
     const s = await getSettings();
     await prisma.$transaction([
-      prisma.fulfillmentAssignment.update({ where: { id: a.id }, data: { status: "SENT", sentAt: clock.now(), ackDueAt: new Date(clock.ms() + s.supplierAckTimeoutMinutes * MINUTE), externalRef: r.externalRef ?? a.externalRef, dispatchAttempts: { increment: 1 }, isSimulated: simulated } }),
+      prisma.fulfillmentAssignment.update({ where: { id: a.id }, data: { status: "SENT", sentAt: clock.now(), ackDueAt: new Date(clock.ms() + s.supplierAckTimeoutMinutes * MINUTE), externalRef: r.externalRef ?? a.externalRef, isSimulated: simulated } }),
       prisma.package.updateMany({ where: { id: packageId, status: "LABEL_PURCHASED" }, data: { status: "SUPPLIER_NOTIFIED" } }),
     ]);
     await audit({ actorType: "SYSTEM", action: "supplier.dispatched", entityType: "FulfillmentAssignment", entityId: a.id, metadata: { supplier: a.supplier.slug, method: a.method, connector: useConnector ? connector.key : "generic", simulated, note: r.note } });
@@ -103,7 +107,6 @@ export async function dispatchToSupplier(packageId: string) {
     }
     return "SENT";
   } catch (err) {
-    await prisma.fulfillmentAssignment.update({ where: { id: a.id }, data: { dispatchAttempts: { increment: 1 } } });
     if (err instanceof PermanentError) {
       await prisma.fulfillmentAssignment.update({ where: { id: a.id }, data: { status: "FAILED", rejectionReason: err.message.slice(0, 300) } });
       await notify({ type: "fulfillment.failed", severity: "CRITICAL", title: "Supplier dispatch failed", body: `Package ${packageId} → ${a.supplier.name}: ${err.message}`, entityType: "Package", entityId: packageId, dedupeKey: `dispatch-failed:${a.id}` });

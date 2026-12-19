@@ -1,111 +1,112 @@
 # Supplier / 3PL onboarding
 
-Supplier records for **Everful**, **JB Jewelry** and an additional template exist only as
-*profiles* (`npm run db:seed`). They are **not** confirmed partners or active integrations, and the
-app never contacts or represents them as such. A supplier becomes usable for real orders only after
-the owner records their written authorization and completes the steps below.
+BidOnIce is **supplier-independent**: every supplier (CJdropshipping, NUOYA, a domestic wholesaler or
+any future partner) is a record you configure in the app, and every SKU can be sourced from several
+suppliers. Switching a SKU to a cheaper supplier is a setting change, never a code change.
+
+Supplier records for **Everful**, **JB Jewelry** and a template exist only as *profiles*
+(`npm run db:seed`). No supplier is a confirmed partner or a connected integration until the owner
+records its written authorization and a supervised test order has succeeded.
+
+## TikTok Shop US rules that shape supplier choice (Seller University, checked Dec 2026)
+
+- Cross-border orders are **not permitted** on the US platform, and TikTok Shipping covers **US
+  domestic warehouses only**. Stock held outside the US (for example in a
+  supplier's China warehouse) cannot fulfil TikTok US orders; a supplier's **US warehouse** can.
+- Sellers may ship from their **own or third-party warehouses**. Each warehouse must be **listed in
+  Seller Center**, and each order must ship from the warehouse **TikTok assigns** to it (a mismatch
+  fee is planned for early 2027).
+- Standard delivery: first delivery attempt within **6 business days**; 95% on time.
+- LIVE auctions: moissanite and other diamond simulants (incl. CZ) are not allowed; new fashion
+  jewelry is not an eligible auction category. Sell those at fixed price in LIVE.
+
+The app enforces this: a real order is only routed to an **active, approved, US, Seller-Center-mapped
+warehouse of an onboarded supplier**, and only to the warehouse TikTok assigned.
 
 ## What a supplier can and cannot see
 
-- Can: only assignments for packages routed to their own warehouses — SKU, title, specs, image,
-  quantity, ship-by time, packing instructions, and (if approved) the TikTok shipping label.
-- Cannot: revenue, prices, margins, costs, payroll, other suppliers, other suppliers' orders, buyer
-  contact data beyond what TikTok prints on the label. Attempts to access another supplier's
-  assignment return "not found".
+- Can: only assignments for packages routed to their own warehouses — SKU (and their own SKU code),
+  title, specs, image, quantity, ship-by time, packing instructions, the TikTok shipping label (if
+  approved for customer data), and in the portal, their own stock counts and units held for BidOnIce.
+- Cannot: revenue, prices, margins, payroll, other suppliers or their orders, other suppliers' SKU
+  codes. Another supplier's assignment or item returns "not found".
 
-## Steps (owner)
+## Onboarding steps (owner)
 
-1. **Agreement.** Obtain a written agreement covering: fulfillment of BidOnIce-owned inventory,
-   fees, processing times, returns/replacements, handling of customer data on labels (use only to
-   ship; destroy spare labels), security contact, and permission to name them as a partner.
-2. **Profile** (Suppliers → supplier): contact, fees per package (fulfillment, shipping handling,
-   packaging), minimum order quantity, processing time, return and replacement policies.
-3. **Warehouses:** add each US warehouse address. After confirming the address is registered as a
-   warehouse in TikTok Seller Center, select the matching TikTok warehouse and tick *approved*.
-   Labels are never purchased for an unapproved or unmapped warehouse.
-4. **Inventory:** record stock BidOnIce actually owns at that warehouse (Inventory → purchase order
-   → approve → receive). The supplier's catalog stock is reference only and is never sold.
-5. **Integration method** (Integration card):
-   - **B. Portal** (recommended to start): create portal logins (bottom of the supplier page). The
-     supplier signs in at `/login`, sees assignments, downloads labels, confirms acknowledge → packing
-     → packed → handed to carrier, reports problems, and uploads packing photos.
-   - **C. Webhook:** enter the supplier's HTTPS URL and generate a signing secret (shown once).
-     Outbound: `POST` `{ "event": "fulfillment.requested", "data": <payload> }` with headers
-     `X-BidOnIce-Timestamp`, `X-BidOnIce-Signature` = hex HMAC-SHA256(secret, timestamp + "." + body),
-     `Idempotency-Key` = assignment id. Cancellations send `fulfillment.cancelled`.
-     Inbound status updates: `POST /api/suppliers/<slug>/webhook` with the same signature headers
-     (timestamp within 5 minutes) and body
-     `{ "eventId": "unique", "assignmentId": "...", "action": "ACKNOWLEDGE|START_PACKING|PACKED|HANDED_OFF|REJECT|ISSUE", "note": "...", "issue": { "type": "OUT_OF_STOCK|DAMAGED|WRONG_ITEM|LABEL_PROBLEM|OTHER", "sku": "...", "description": "..." } }`.
-     Label links in payloads are signed and expire after 72 hours.
-   - **A. API:** generic REST adapter (`POST <baseUrl>/fulfillment-requests`, auth header stored
-     encrypted). Map it to the supplier's documented API once they grant access; do not guess
-     undocumented endpoints.
-   - **D. File export:** the supplier page (and portal) offers a CSV of open assignments: SKUs,
-     quantities, ship-by, tracking and 24-hour label links. No prices or buyer data.
-   - **E. Manual:** a manager is alerted to forward each assignment.
-6. **Authorization & data approval:** tick *Supplier has authorized this arrangement*, record the
-   evidence (agreement date, signatory), and tick *Approved to receive customer shipping labels* only
-   once data-handling terms are signed. Then set status **SANDBOX** for testing.
-7. **Test in DEMO/SANDBOX:** generate simulated orders (Settings → Demo data) routed to the
-   supplier's warehouse and have the supplier walk through the portal or webhook flow. Simulated labels
-   are watermarked and must not be used.
-8. **Activate:** set status **ACTIVE**. (The app refuses ACTIVE without confirmed authorization.)
-9. **Quality:** record inspections on the supplier page; review rejection/issue rates monthly.
+1. **Agreement.** In writing: permission to resell/fulfil, fees, processing times (TikTok handling
+   time: dispatch within ~2 business days), plain packaging without supplier branding or invoices,
+   returns/replacements, handling of customer data on labels (ship only; destroy spare labels), stock
+   updates, permission to use product photos, security contact.
+2. **Profile** (Suppliers → supplier): contact, country, fees per package (fulfillment, shipping
+   handling, packaging), minimum order quantity, processing time, return and replacement policies.
+3. **Warehouses:** add each warehouse with its country. After confirming it is listed in TikTok Seller
+   Center, select the matching TikTok warehouse and tick *approved*. Non-US or unapproved warehouses
+   never receive real orders.
+4. **Catalog:** add the supplier's items (their SKU, name, wholesale price, stock).
+5. **Connector** (Connector & capabilities card): choose how BidOnIce talks to the supplier.
+   - **Standard** (any supplier, no code): orders through the **portal**, a signed **webhook**, the
+     supplier's **REST API**, a **bulk CSV export** or **manual** hand-off; stock from a CSV/JSON feed,
+     Google Sheet, Shopify, webhook, portal or manual updates.
+   - **CJdropshipping**: see `CJDROPSHIPPING_SETUP.md`.
+   The capability table shows each function as *Supported*, *Documented, not yet verified*, *Manual /
+   portal* or *Not available*. Nothing documented-but-untested is ever shown as connected.
+6. **Inventory sync** (Automatic inventory sync card): CSV feed URL / Google Sheet (published as CSV),
+   JSON feed (REST API) with optional auth header, Shopify (Dev Dashboard app with read_products +
+   read_inventory; client ID and secret), or the supplier's connector (e.g. CJ). Interval 5–1440 min.
+   A full feed is authoritative (missing items → 0). Set a **safety buffer** (units held back per item)
+   for stock the supplier sells elsewhere between syncs. **Max stock age** (Settings, default 24h) stops
+   a SKU selling when its count is too old; it resumes on the next good count.
+7. **Authorization & data approval:** tick *Supplier has authorized this arrangement* with evidence, and
+   *Approved to receive customer shipping labels* only once data-handling terms are signed. Status
+   **SANDBOX** for testing, **ACTIVE** after a supervised real order.
+8. **Portal logins** for supplier staff (bottom of the supplier page).
 
-## Supplier-stock mode (sandbox and planning only)
+## Sourcing a SKU from one or more suppliers
 
-For US-local live TikTok orders, use owned inventory at the supplier's authorized US warehouse. Third-party fulfillment still ships directly to the buyer; the retailer retains ownership and the supplier is the fulfillment provider. Supplier catalog stock may be monitored and tested in the sandbox, but is not published as live stock or routed to real labels or dispatch. Do not interpret supplier factory counts as owned inventory. Verify current TikTok policy and approved product category before operating.
+On **Products → (product) → Supplier sources**, each SKU lists every supplier that can supply it:
+their SKU, ships-from warehouse, status, unit cost, per-order fees, **minimum profitable price**,
+profit at your list price, stock and freshness, live eligibility and reliability score.
 
-Each seller SKU maps to the exact product variant. Configure separate supplier profiles for each company, and each physical warehouse with its matching TikTok warehouse ID. Use explicit SKU mappings for suppliers; do not substitute styles or fulfill from a warehouse different from the order assignment. Owned inventory can be held at several approved locations, but TikTok's assigned ship-from location is binding. If a confirmed location cannot fulfill, stop for review rather than reroute an order or label to another location automatically.
+- **Add supplier source**: pick a supplier item + warehouse, as *Standby* (compare only) or *Active*.
+- **Switch to this supplier**: makes that source the only active one; others go to standby. Orders
+  already placed keep the supplier they were routed to — nothing in flight is moved.
+- **Also sell from here**: several active sources at once (each publishes its own stock to its own
+  TikTok warehouse; TikTok assigns each order to a warehouse, and that assignment is binding).
+- **Disable**: stop a source immediately; units already sold to paid orders still ship.
+- A supplier item can be the active source of only one SKU (prevents selling the same stock twice).
+- If the assigned source cannot fulfil an order, the order is **flagged for review** — the app never
+  silently substitutes another supplier, warehouse or product.
 
-The following steps describe the sandbox supplier-stock workflow.
+Owned stock (bought and received into a warehouse) and supplier-reported stock are always kept
+separate: supplier stock is excluded from inventory value, purchase orders and restock suggestions.
 
-1. **Agreement first.** In writing: the supplier allows you to resell these items, ships within TikTok's
-   handling time (dispatch within 2 business days; delivered within about 6), uses plain packaging with
-   no supplier branding or invoices, keeps stock counts current, and permits use of their product photos.
-   The supplier must ship from a **US warehouse** registered as your warehouse in TikTok Seller Center.
-2. **Catalog:** on the supplier's page add each item (supplier SKU, name, wholesale price, current stock).
-3. **Product & SKU:** create the product and SKU on Products (your price and minimum price), then
-   **Owned or dropship → Make dropship**, choosing the supplier item and warehouse. The SKU takes the
-   supplier's wholesale price as its cost. One SKU per supplier item.
-4. **Stock:** BidOnIce only sells up to the supplier's reported count; unknown counts sell nothing.
-   Counts can be updated on the supplier page, by the supplier in the portal (**Stock**), or by their
-   system with a signed `STOCK_UPDATE` webhook:
-   `{ "eventId": "unique", "action": "STOCK_UPDATE", "stock": [{ "supplierSku": "EV-123", "quantity": 12 }] }`
-   (unknown SKUs are returned as `unknownSkus`). You are alerted if a count drops below orders already
-   committed, and when a dropship item's count is more than 24 hours old.
-5. **Automatic inventory sync (recommended).** On the supplier page, **Automatic inventory sync**
-   pulls the supplier's stock every 5–1440 minutes (default 15) from whichever they already have:
-   - **CSV feed URL** (also a Google Sheet: *File → Share → Publish to web → CSV*): name the SKU and
-     quantity columns. Rows for the same SKU are added together. Use a feed limited to the linked warehouse if evaluating its local stock.
-   - **JSON feed URL**: name the SKU and quantity fields (dotted paths allowed) and, if needed, the
-     path to the list of items. Optional auth header (stored encrypted).
-   - **Shopify store**: the supplier creates an app in Shopify's Dev Dashboard with **read_products**
-     and **read_inventory**, and gives you its client ID and secret (or a legacy `shpat_` token).
-     BidOnIce reads each variant's SKU and total sellable quantity (API version 2026-10).
+## Orders with items from several suppliers
 
-   A full feed is authoritative: dropship items it no longer lists are set to 0. If a sync fails, the
-   last counts stay in use and you are alerted after 3 failures in a row.
-   **Safety buffer** (per supplier) holds back N units of every item, covering stock the supplier sells
-   elsewhere between syncs. **Max stock age** (Settings, default 24h) stops a SKU selling when its
-   count is older than that, with a warning at half the age; it resumes on the next good count.
-   Units already sold to paid orders are never taken away. The supplier's portal shows how many units
-   are **held for BidOnIce orders**, so they set them aside until shipped.
+BidOnIce splits such orders into one package per supplier/warehouse, each with its own label and
+supplier assignment, and never combines a TikTok package that also holds another supplier's items.
+**Live caveat:** a TikTok order carries one assigned warehouse; until TikTok's per-package warehouse
+data is verified for your account, live orders that mix items from different suppliers' warehouses are
+flagged for review instead of being split automatically (see `PRODUCTION_BLOCKERS.md`).
 
-   Message to send a supplier:
-   > To sell your items without overselling, we sync your stock automatically. Could you share one of:
-   > (1) a CSV or JSON inventory feed URL with your SKU and available quantity, updated at least hourly;
-   > (2) a Google Sheet with SKU and quantity, published as CSV; or (3) if you use Shopify, a Dev
-   > Dashboard app with read_products and read_inventory access, and its client ID and secret?
-   > We only read stock levels.
-6. Supplier stock never counts as owned inventory: it is excluded from inventory value, purchase orders
-   and restock suggestions. Switching a SKU back to **owned** drops the supplier's quantity.
+## Supplier payments and reliability
 
-Auction note: the application conservatively blocks diamond simulants, including CZ, from auction listings. Confirm the exact product and category eligibility with TikTok before auctioning; use eligible fixed-price LIVE listings as an alternative.
+- **Payments** (supplier page): what you owe (dropship goods + per-package fees once handed over, plus
+  approved purchase orders, minus payments recorded) and what is coming due for unshipped orders.
+  BidOnIce never pays a supplier automatically.
+- **Reliability** (last 90 days, real orders only): acknowledgement on time, shipped before the ship-by
+  deadline, rejections, issues, problem packages, sync health, and a 0–100 score after 5+ orders.
+
+## Message to send a supplier for stock sync
+
+> To sell your items without overselling, we sync your stock automatically. Could you share one of:
+> (1) a CSV or JSON inventory feed URL with your SKU and available quantity at your US warehouse,
+> updated at least hourly; (2) a Google Sheet with SKU and quantity, published as CSV; or (3) if you use
+> Shopify, a Dev Dashboard app with read_products and read_inventory access, and its client ID and
+> secret? We only read stock levels.
 
 ## Operating rules communicated to the supplier
 
 - Pack exactly the listed SKUs/quantities into one package; attach only the provided label.
 - Confirm hand-off when the carrier collects; BidOnIce marks shipped only after the carrier scan.
-- If an assignment shows CANCELLED, do not ship.
-- Report shortages or damage immediately instead of substituting items.
+- If an assignment shows CANCELLED, do not ship. Report shortages or damage instead of substituting.
+- Keep stock counts current; set aside units shown as held for BidOnIce orders.

@@ -43,6 +43,21 @@ Nothing in this checklist has been performed yet: all automated results so far a
 - [ ] First carrier scan moves package and order to IN TRANSIT; inventory reservation consumed.
 - [ ] Delivery scan → DELIVERED.
 
+## F2. Supplier connector (e.g. CJdropshipping) 💲
+- [ ] Connector settings saved; **Test connection** succeeds (API key accepted).
+- [ ] Inventory sync via the connector shows US-warehouse stock that matches the supplier's dashboard.
+- [ ] Cost sync matches the supplier's current price for 3 SKUs.
+- [ ] One order in APPROVAL mode: supplier order created (not paid), payment alert received, you pay
+      it in the supplier's account, label uploaded once, status reaches handed off, carrier scan → IN TRANSIT.
+- [ ] Cancellation of an unpaid test order succeeds; a paid order is refused with a clear message.
+- [ ] Supplier webhook (if configured) arrives with a valid signature.
+
+## F3. Multi-supplier sourcing
+- [ ] A SKU with two sources: switching sources moves new orders only; an in-flight order stays with
+      the original supplier; each supplier receives its own SKU code.
+- [ ] An order assigned by TikTok to supplier B's warehouse routes to supplier B even when A has stock.
+- [ ] Out of stock at the assigned source → order flagged for review, nothing substituted.
+
 ## G. Exceptions
 - [ ] Emergency pause stops new label purchases and dispatch; resume continues them; no orders lost.
 - [ ] Supplier "out of stock" report puts the package in EXCEPTION with a critical alert.
