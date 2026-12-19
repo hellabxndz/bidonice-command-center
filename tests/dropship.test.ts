@@ -148,3 +148,12 @@ describe("dropship mode", () => {
     expect(await prisma.notification.count({ where: { type: "dropship.stock_stale" } })).toBe(1);
   });
 });
+
+it("blocks stale supplier stock at routing time even before the stale-stock sweep", async () => {
+  await updateSupplierStock({ catalogItemId: ds.itemId, quantity: 5, via: "STAFF" });
+  clock.advance(DAY + MINUTE);
+  const o = await order();
+  await drain();
+  expect((await prisma.order.findUniqueOrThrow({ where: { tiktokOrderId: o.id } })).internalStatus).toBe("NEEDS_ATTENTION");
+  expect((await balance()).reserved).toBe(0);
+});

@@ -52,9 +52,13 @@ the owner records their written authorization and completes the steps below.
 8. **Activate:** set status **ACTIVE**. (The app refuses ACTIVE without confirmed authorization.)
 9. **Quality:** record inspections on the supplier page; review rejection/issue rates monthly.
 
-## Dropship mode (selling the supplier's stock)
+## Supplier-stock mode (sandbox and planning only)
 
-Use this when you sell items the supplier stocks and ships, instead of stock you bought.
+For US-local live TikTok orders, use owned inventory at the supplier's authorized US warehouse. Third-party fulfillment still ships directly to the buyer; the retailer retains ownership and the supplier is the fulfillment provider. Supplier catalog stock may be monitored and tested in the sandbox, but is not published as live stock or routed to real labels or dispatch. Do not interpret supplier factory counts as owned inventory. Verify current TikTok policy and approved product category before operating.
+
+Each seller SKU maps to the exact product variant. Configure separate supplier profiles for each company, and each physical warehouse with its matching TikTok warehouse ID. Use explicit SKU mappings for suppliers; do not substitute styles or fulfill from a warehouse different from the order assignment. Owned inventory can be held at several approved locations, but TikTok's assigned ship-from location is binding. If a confirmed location cannot fulfill, stop for review rather than reroute an order or label to another location automatically.
+
+The following steps describe the sandbox supplier-stock workflow.
 
 1. **Agreement first.** In writing: the supplier allows you to resell these items, ships within TikTok's
    handling time (dispatch within 2 business days; delivered within about 6), uses plain packaging with
@@ -73,7 +77,7 @@ Use this when you sell items the supplier stocks and ships, instead of stock you
 5. **Automatic inventory sync (recommended).** On the supplier page, **Automatic inventory sync**
    pulls the supplier's stock every 5–1440 minutes (default 15) from whichever they already have:
    - **CSV feed URL** (also a Google Sheet: *File → Share → Publish to web → CSV*): name the SKU and
-     quantity columns. Rows for the same SKU (e.g. several locations) are added together.
+     quantity columns. Rows for the same SKU are added together. Use a feed limited to the linked warehouse if evaluating its local stock.
    - **JSON feed URL**: name the SKU and quantity fields (dotted paths allowed) and, if needed, the
      path to the list of items. Optional auth header (stored encrypted).
    - **Shopify store**: the supplier creates an app in Shopify's Dev Dashboard with **read_products**
@@ -97,8 +101,7 @@ Use this when you sell items the supplier stocks and ships, instead of stock you
 6. Supplier stock never counts as owned inventory: it is excluded from inventory value, purchase orders
    and restock suggestions. Switching a SKU back to **owned** drops the supplier's quantity.
 
-Auction note: TikTok does not allow moissanite or other diamond simulants (which includes CZ) in LIVE
-auctions, and new fashion jewelry is not an eligible auction category. Sell such items at fixed price in LIVE.
+Auction note: the application conservatively blocks diamond simulants, including CZ, from auction listings. Confirm the exact product and category eligibility with TikTok before auctioning; use eligible fixed-price LIVE listings as an alternative.
 
 ## Operating rules communicated to the supplier
 

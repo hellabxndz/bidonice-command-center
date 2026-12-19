@@ -18,7 +18,7 @@ export async function autopilotReadiness(): Promise<ReadinessCheck[]> {
       integrationStatus: "ACTIVE",
       partnershipConfirmed: true,
       approvedForCustomerData: true,
-      warehouses: { some: { isApprovedShipFrom: true, tiktokWarehouseId: { not: null } } },
+      warehouses: { some: { active: true, country: "US", isApprovedShipFrom: true, tiktokWarehouseId: { not: null } } },
     },
   });
   return [
