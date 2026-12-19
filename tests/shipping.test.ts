@@ -5,7 +5,7 @@ import { enqueue } from "@/server/jobs/queue";
 import { purchaseLabel } from "@/server/fulfillment/labels";
 import { finalizePackage } from "@/server/fulfillment/consolidation";
 import { emergencyPause, resumeAutomation, setAutomationMode } from "@/server/automation/control";
-import { sandboxControl, sandboxCarrierScan, sandboxCancelOrder } from "@/server/tiktok/sandbox";
+import { sandboxControl, sandboxCarrierScan, sandboxCancelOrder, sandboxUpdateOrder } from "@/server/tiktok/sandbox";
 import { applySupplierAction } from "@/server/suppliers/dispatch";
 import { storage } from "@/server/storage";
 import { startLiveSession, endLiveSession } from "@/server/live/sessions";
@@ -153,10 +153,12 @@ describe("package consolidation", () => {
   });
 
   it("splits when TikTok does not list the packages as combinable", async () => {
-    // Same buyer/address for us, but TikTok assigned different ship-from warehouses (unmapped here).
-    await placeOrder(f, { buyer: "b1", warehouseId: "TTW-X" });
-    await placeOrder(f, { buyer: "b1", warehouseId: "TTW-Y" });
+    // Same buyer, address and mapped warehouse for us, but TikTok does not list the packages as
+    // combinable (here: a different shipping type on one order). TikTok's view wins: split.
+    await placeOrder(f, { buyer: "b1", warehouseId: "TTW-A" });
+    const second = await placeOrder(f, { buyer: "b1", warehouseId: "TTW-A" });
     await drain();
+    await sandboxUpdateOrder(second.id, { shipping_type: "SELLER" });
     expect(await prisma.package.count()).toBe(1);
     clock.advance(31 * MINUTE);
     const pkg = await prisma.package.findFirstOrThrow();
